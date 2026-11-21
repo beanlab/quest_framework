@@ -257,8 +257,6 @@ class Historian:
             args = await self.run_step('args', lambda: args)
             kwargs = await self.run_step('kwargs', lambda: kwargs)
             result = await self.run_step(get_function_name(func), func, *args, **kwargs)
-            # TODO - after refactor resource streams, wire this concept back in
-            # self._resource_runtime.notify_of_workflow_stop()
             return result
 
         return wrapped
@@ -280,8 +278,9 @@ class Historian:
         @wraps(func)
         async def wrapped(*args, **kwargs):
             try:
-                await func(*args, **kwargs)
+                result = await func(*args, **kwargs)
                 await self._ledger.clear()
+                return result
 
             except asyncio.CancelledError as cancel:
                 if not is_suspension(cancel):

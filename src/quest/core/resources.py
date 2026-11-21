@@ -139,9 +139,15 @@ class ResourceManager:
                 resources_updated.clear()
                 quest_logger.debug('Resource update observed for %s', identities)
 
+                # When the workflow fails, it fails this future with the exception
+                # By waiting on this failed future, the exception propagates to resource observers
+                if self._fatal_exception.done():
+                    await self._fatal_exception
+
                 if self._workflow_complete:
                     return
-                elif self._workflow_suspended:
+
+                if self._workflow_suspended:
                     raise_suspension()
 
                 yield await self._get_resources(identities)
@@ -165,11 +171,6 @@ class ResourceManager:
         # We rely on the replay to build up the resource state,
         #  so calling this before replay is complete will produce incorrect results
         await self._replay_stream.replay_complete()
-
-        # When the workflow fails, it fails this future with the exception
-        # By waiting on this failed future, the exception propagates to resource observers
-        if self._fatal_exception.done():
-            await self._fatal_exception
 
         state = [
             (ident, name, state.value)
