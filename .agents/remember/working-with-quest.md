@@ -63,10 +63,14 @@ For shared resources, the parent workflow can create a resource and let its mana
 
 ### The exposed surface is the interface
 
-Workflow control flow determines which states and actions exist for external consumers at each phase:
+Workflow control flow determines which states and actions exist for external consumers at each phase. Keep external routing distinct from calls made by managed workflow code:
+
+- The hosting application owns transport, authentication, and routing of inbound requests. For a running `Workflow`, route an external action request through its public `Workflow.invoke_action(identity, name, *args, **kwargs)` method and await the returned task. This public wrapper delegates to `Historian.external_invoke_action`; it is the external-event path, not a call into workflow code's internal action API.
+- `Historian.invoke_action` is the internal, managed-workflow path. It is used by workflow-owned action routes (for example, decorated `Resource` actions) and is not the API for a host or external client. Do not import or call `Historian` directly from application code or public-API tests to simulate an external request.
+- `external=False` controls whether an action/state is exposed to external consumers and whether it is accepted through the external action path. It does not prohibit legitimate workflow-internal use through the internal route. Do not assume hidden resources must reject internal calls.
 
 - Scope resources to the identities that should see or invoke them; `None` denotes public resources. Authentication and entitlement to present identities belong to the hosting application. Follow the agreed public-resource identity-selection convention; that calling convention remains an open question in the test plan.
-- Knowing an action name does not make an unavailable or internal-only action externally invocable. Actions are not externally available during reconstruction.
+- Knowing an action name does not make an unavailable or internal-only action externally invocable. Actions are not externally available during reconstruction. Test external rejection through `Workflow.invoke_action`, which exercises the external path; internal calls have a separate routing contract.
 - An advertised action can disappear before invocation; clients must handle that race. Arbitrary action bodies are not atomic across awaits.
 - Resource streams provide current snapshots, not event logs. Updates can coalesce, and historical scenes are not published during replay. Do not require consumers to observe every intermediate phase.
 - Streams close on normal workflow completion and propagate terminal workflow failure. The hosting transport must communicate those outcomes to its consumers.

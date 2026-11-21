@@ -43,6 +43,14 @@ class Resources:
     actions: list[tuple[IDENTITY, NAME]]
 
 
+class UnrecognizedIdentity(Exception):
+    pass
+
+
+class ActionNotDefined(Exception):
+    pass
+
+
 class ResourceStream:
     def __init__(self, resource_iterator: AsyncGenerator[Resources, None]):
         self._entered = False
@@ -226,17 +234,30 @@ class ResourceManager:
         if identity not in self._actions:
             self._actions[identity] = {}
         self._actions[identity][name] = Action(func, external)
-        self._notify_resource_change(identity)
+        if external:
+            self._notify_resource_change(identity)
 
     async def remove_action(self, task_id, identity: str, name: str):
         await self._with_single_record('remove_action', task_id, identity, name, None)
+        action = self._actions[identity][name]
 
         del self._actions[identity][name]
         if not self._actions[identity]:
             del self._actions[identity]
-        self._notify_resource_change(identity)
 
-    async def invoke_action(self, caller_task_id, identity: str, name: str, *args, **kwargs):
+        if action.external:
+            self._notify_resource_change(identity)
+
+    def has_action(self, identity: IDENTITY, name: str, external: bool):
+        action = self._actions.get(identity, {}).get(name, None)
+        if external:
+            # If we are querying about an external action, the recorded action must be annotated as external
+            return action is not None and action.external
+        else:
+            # Internal calls can also invoke external actions
+            return action is not None
+
+    async def invoke_action(self, caller_task_id, identity: IDENTITY, name: str, *args, **kwargs):
         await self._with_single_record('invoke_action', caller_task_id, identity, name, (args, kwargs))
         return await self._actions[identity][name].func(*args, **kwargs)
 
@@ -245,11 +266,3 @@ class ResourceManager:
             'invoke_external_action', caller_task_id, identity, name, (identity, name, args, kwargs)
         )
         return await self._actions[identity][name].func(*args, **kwargs)
-        # TODO - should we use step_handler to run args and kwargs steps like historian.run?
-        # Should historian.run be an external action and all threads start from external?
-        # I really like that idea.
-        # Then only the external thread starts, and it kicks off the main run.
-        # All functions kicked off by the external task have the same guards: input memory, error handling, etc.
-        # Should a subsequent external event be allowed to crash the workflow if there is an error?
-        #  Should all external tasks run in the same TaskGroup?
-

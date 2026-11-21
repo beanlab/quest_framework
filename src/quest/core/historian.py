@@ -66,6 +66,7 @@ class Historian:
     ):
         # public for `alias`
         self.workflow_id = workflow_id
+        self.external_task_id = self.workflow_id + '.external'
 
         self._func = func
         self._args = args
@@ -157,15 +158,21 @@ class Historian:
 
     @alogged
     async def invoke_action(self, ident, name, *args, **kwargs):
+        if not self._resource_manager.has_action(ident, name, external=False):
+            raise ValueError(ident, name)
+
         return await self._resource_manager.invoke_action(self._get_current_task_id(), ident, name, *args, **kwargs)
 
     @logged
     def external_invoke_action(self, ident, name, *args, **kwargs) -> asyncio.Task:
         # This is the function that should be called from tasks that are not managed by the Historian
+        if not self._resource_manager.has_action(ident, name, external=True):
+            raise ValueError(ident, name)
+
         self._ledger.add_record(
-            self.workflow_id,
+            self.external_task_id,
             'invoke',
-            action_id := self._unique_id_handler.get_unique_id(self.workflow_id, name),
+            action_id := self._unique_id_handler.get_unique_id(self.external_task_id, name),
             (action_id, ident, name, args, kwargs)
         )
         return self._external_invoke_action(action_id, ident, name, args, kwargs)
@@ -183,7 +190,7 @@ class Historian:
             action,
             (action_id, ident, name, *args),
             kwargs,
-            # task_name=name
+            task_name=action_id
         )
         return task
 
@@ -330,7 +337,7 @@ class Historian:
                     self._external_action_handler,
                     (self._external_events,),
                     {},
-                    task_name=self.workflow_id + '.external_replay',
+                    task_name=self.external_task_id,
                     task_factory=_task_factory.create_task
                 )
 
