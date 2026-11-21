@@ -3,24 +3,23 @@ import asyncio
 import pytest
 
 from quest import Action, LocalFileSystemBlobStorage, PersistentHistory, State, Workflow, step
+from testing_utils import (
+    next_snapshot as _next_snapshot,
+    snapshot_matching as _snapshot_matching,
+    wait_for as _wait_for,
+)
 
 
 async def wait_for(event):
-    await asyncio.wait_for(event.wait(), timeout=3)
+    await _wait_for(event, timeout=3)
 
 
 async def next_snapshot(stream):
-    return await asyncio.wait_for(anext(stream), timeout=3)
+    return await _next_snapshot(stream, timeout=3)
 
 
 async def snapshot_matching(stream, predicate):
-    # Streams are current views, so skip empty/earlier snapshots until the
-    # expected resource has actually been published.
-    for _ in range(20):
-        snapshot = await next_snapshot(stream)
-        if predicate(snapshot):
-            return snapshot
-    raise AssertionError("Expected resource snapshot was not published")
+    return await _snapshot_matching(stream, predicate, timeout=3)
 
 
 @pytest.mark.asyncio

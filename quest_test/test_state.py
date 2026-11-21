@@ -3,20 +3,7 @@ import asyncio
 import pytest
 
 from quest import State, Workflow
-
-
-async def wait_for(event):
-    await asyncio.wait_for(event.wait(), timeout=2)
-
-
-async def next_snapshot(stream, deadline=None):
-    loop = asyncio.get_running_loop()
-    if deadline is None:
-        deadline = loop.time() + 2
-    remaining = deadline - loop.time()
-    if remaining <= 0:
-        raise asyncio.TimeoutError
-    return await asyncio.wait_for(anext(stream), timeout=remaining)
+from testing_utils import next_snapshot, snapshot_matching, wait_for
 
 
 @pytest.mark.asyncio
@@ -108,11 +95,9 @@ async def test_state_values_are_visible_as_current_snapshots():
 
 
 async def _snapshot_with_value(stream, value):
-    deadline = asyncio.get_running_loop().time() + 2
-    while True:
-        snapshot = await next_snapshot(stream, deadline)
-        if any(entry[2] == value for entry in snapshot.state):
-            return snapshot
+    return await snapshot_matching(stream, lambda snapshot: any(
+        entry[2] == value for entry in snapshot.state
+    ))
 
 
 @pytest.mark.asyncio
@@ -209,19 +194,13 @@ async def test_state_names_and_identities_are_independent():
 
 
 async def _snapshot_with_entries(stream, expected):
-    deadline = asyncio.get_running_loop().time() + 2
-    while True:
-        snapshot = await next_snapshot(stream, deadline)
-        if expected.issubset(set(snapshot.state)):
-            return snapshot
+    return await snapshot_matching(
+        stream, lambda snapshot: expected.issubset(set(snapshot.state))
+    )
 
 
 async def _snapshot_empty(stream):
-    deadline = asyncio.get_running_loop().time() + 2
-    while True:
-        snapshot = await next_snapshot(stream, deadline)
-        if not snapshot.state:
-            return snapshot
+    return await snapshot_matching(stream, lambda snapshot: not snapshot.state)
 
 
 @pytest.mark.asyncio

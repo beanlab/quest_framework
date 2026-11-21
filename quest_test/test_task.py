@@ -3,22 +3,7 @@ import asyncio
 import pytest
 
 from quest import Workflow, Queue, step, task
-
-
-async def wait_for(event):
-    await asyncio.wait_for(event.wait(), timeout=2)
-
-
-class Gate:
-    """A test-host checkpoint for placing interruption at a known boundary."""
-
-    def __init__(self):
-        self.reached = asyncio.Event()
-        self.release = asyncio.Event()
-
-    async def wait(self):
-        self.reached.set()
-        await self.release.wait()
+from testing_utils import Gate, wait_for
 
 
 @pytest.mark.asyncio
