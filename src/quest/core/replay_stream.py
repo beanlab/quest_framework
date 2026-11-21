@@ -54,7 +54,7 @@ class ReplayStream:
     def when(self) -> datetime.datetime:
         return (
             max(self._current_record_timestamp.values())
-            if not self._last_record_gate.done()
+            if self._last_record_gate is not None and not self._last_record_gate.done()
             else get_current_timestamp()
         )
 

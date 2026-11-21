@@ -61,6 +61,8 @@ Create workflow-owned queues and other resources inside workflow execution and m
 
 For shared resources, the parent workflow can create a resource and let its managed children use that same active instance. Keep its scope open until the children finish using it. This is sharing within one execution, not retaining an instance across restarts.
 
+`these(collection)` groups resource contexts in a list, dictionary, or generator and may also contain ordinary values such as metadata. Quest enters/scopes the resource members; ordinary values remain unchanged and accessible in the returned group (under the same dictionary key or list/generator position). Mutable ordinary values remain the same live object where identity is meaningful. This is an in-execution association, not a serialization or replay type-fidelity guarantee. The approved mixed-value behavior does not settle general custom-context semantics, partial-entry cleanup, synchronous contexts, exception suppression, reverse exit order, or `__aenter__` replacement behavior.
+
 ### The exposed surface is the interface
 
 Workflow control flow determines which states and actions exist for external consumers at each phase. Keep external routing distinct from calls made by managed workflow code:
