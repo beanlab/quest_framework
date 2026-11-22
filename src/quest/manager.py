@@ -1,6 +1,5 @@
 import asyncio
 from contextvars import ContextVar
-from datetime import datetime
 from typing import Protocol, Callable, TypeVar, Any, TypedDict
 
 from .core.history import History
@@ -174,7 +173,7 @@ class WorkflowManager:
     async def start_workflow(self, workflow_type: str, workflow_id: str, *workflow_args, delete_on_finish: bool = True,
                              **workflow_kwargs):
         """Start the workflow, but do not restart previously canceled ones"""
-        start_time = datetime.utcnow().isoformat()  # TODO fix deprecated utcnow()
+        start_time = get_current_timestamp().isoformat()
 
         if workflow_id in self._workflows:
             raise DuplicateWorkflowException(f'Workflow "{workflow_id}" already exists')
