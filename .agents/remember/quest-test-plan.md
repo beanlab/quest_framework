@@ -10,35 +10,44 @@
 
 For test work, also read the implemented `quest_test/test_step.py` and `quest_test/test_task.py`, plus current `src/quest/__init__.py`. For failure/stream work, read [the unobserved resource-stream exception backlog item](../backlog/resource-stream-unobserved-exceptions.md). Read relevant current implementation as needed, but **do not inspect `quest_test/v3/` or `src/v3/`** without a change in the user's instruction. Scratch probe/review files are not required session context.
 
-### Implemented suites
+### Implemented suites and latest verification
 
-| Suite | Status | Coverage |
-| --- | --- | --- |
-| `quest_test/test_step.py` | 8 tests passing; user-requested comment/lifecycle revisions applied | ST01–ST07 (ST05 combined with ST02), ST09, plus one dedicated WF03 task-cancellation check; ST08/ST10 remain assigned to later integration coverage |
-| `quest_test/test_task.py` | 8 tests passing; interactive delegate implementation/review and TK04 readiness correction complete | TK01–TK06 and TK08, including TK04's changed-scheduling replay-order assertions; TK07 remains optional |
-| Remaining suites | Planned, not implemented in this effort | Sections 3–16, apart from coverage explicitly supplied by the two suites above |
+All 16 root-level domain suites exist. Each row gives the collected case count, result of the latest explicit-path full run, and its principal inventory coverage. Counts include parameterized cases.
 
-Both suites have scenario comments and play-by-play explanations. Helpers are currently small/local; no general fixture framework has been built. The task suite received revisions for fresh resources/events per attempt, distinguishing operation attempts from completion, explicit sibling readiness/completion, and checking values at awaiters. TK04 now waits for both producer bodies to start before recording either put; its replay retains the original operation-order assertions while reversing host release order.
+| Suite | Cases | Latest run | Principal scenarios |
+| --- | ---: | --- | --- |
+| `quest_test/test_action.py` | 8 | 8 passed | AC01–AC09, AC10 combined; ID01–ID03 |
+| `quest_test/test_alias.py` | 6 | 6 passed | AL01–AL06, ID04 |
+| `quest_test/test_identity_queue.py` | 4 | 4 passed | IQ01–IQ05 |
+| `quest_test/test_integration.py` | 4 | 3 passed, CX04 failed | CX01–CX04; CX04 is accepted-action nested-effect replay |
+| `quest_test/test_manager.py` | 7 | 6 passed, MA13 failed | MA01–MA07, MA10, MA11; MA13 is abrupt fresh-process discovery |
+| `quest_test/test_persistence.py` | 4 | 4 passed | PH01–PH03, PH06 |
+| `quest_test/test_process_recovery.py` | 2 | 2 passed | CX09/ST10 and bare-workflow abrupt-process recovery |
+| `quest_test/test_queue.py` | 5 | 5 passed | QU01–QU06 |
+| `quest_test/test_resource.py` | 6 | 6 passed | RE01–RE05, RE07–RE09 |
+| `quest_test/test_state.py` | 7 | 7 passed | SA01–SA07 |
+| `quest_test/test_step.py` | 8 | 8 passed | ST01–ST07, ST09; ST05 with ST02; dedicated WF03 cancellation check |
+| `quest_test/test_storage.py` | 9 | 9 passed | BS01–BS07 (memory and filesystem backends where relevant) |
+| `quest_test/test_task.py` | 8 | 8 passed | TK01–TK06, TK08 |
+| `quest_test/test_these.py` | 12 | 12 passed | TH01–TH07 |
+| `quest_test/test_time.py` | 4 | 4 passed | TI01–TI05, TI07 |
+| `quest_test/test_workflow.py` | 10 | 10 passed | WF01–WF10, WF12 |
 
-Latest verification after the user's `get_id` fix and the delegate's TK04 readiness correction:
+Verification was `poetry run pytest -q` over those 16 explicit paths only (no `v3` discovery): **104 collected, 102 passed, 2 failed**. The remaining focused groups reviewed for this handoff were persistence (4/4 pass), storage (9/9 pass), integration (3/4 pass; CX04 failure), and process recovery (2/2 pass). `quest_test/testing_utils.py` is the shared helper module. It uses public `NoOpSerializer` and defaults manager/history helpers to shared `InMemoryBlobStorage`; filesystem storage is used intentionally for backend and separate-process cases.
 
-```bash
-poetry run pytest -q quest_test/test_task.py::test_controlled_task_interleaving_replays_queue_operation_order
-# 1 passed
-poetry run pytest -q quest_test/test_task.py quest_test/test_step.py
-# 16 passed
-```
+The failures are independently reviewed and were not hidden with xfails, changed expectations, or framework edits in this task:
 
-The combined run still emitted the known `Future exception was never retrieved` diagnostic for an expected workflow failure. Passing tests do not resolve that observer-Future issue.
+- **MA13 — `quest_test/test_manager.py::test_manager_discovers_unfinished_workflow_after_abrupt_process_exit`:** after the child process is killed without manager exit, a fresh manager cannot discover the unfinished workflow (`KeyError: 'durable'`). The history's completed-step witness exists, but persisted manager registration is written on normal manager exit; see [revisit-persistence](../backlog/revisit-persistence.md). This is distinct from passing graceful manager restart and retained-result fresh-process tests, and from the passing bare-`Workflow` abrupt-replay/idempotency scenario.
+- **CX04 — `quest_test/test_integration.py::test_accepted_resource_action_replays_nested_effect_and_publishes_confirmation`:** independently reviewed as a valid scenario. On suspension, `Resource.__aexit__` records `remove_action`; replay of the pending nested action waits on that historical event while the owner remains in the active resource scope, then teardown hits `InvalidStateError`. This is the observed cycle/teardown symptom, not a confirmed general resource-cleanup contract or a proposed framework fix.
 
-Normal pytest invocation works; no logging-suppression wrapper is needed. Run these explicit paths rather than broad discovery of the old suite.
+`quest_test/testing_utils.py` centralizes the shared snapshot/manager helpers. Workflow-result propagation, manager action routing, workflow result/failure paths, replay publication and invocation barriers, and active-stream terminal error propagation now have passing coverage. Passing tests do not settle contracts outside their assertions or the unresolved failures above. Optional TK07, TI06, RE06, CX07, and CX10 extensions are not implemented. Other deferred contracts include PH04 raw-history operations; MA08 active deletion, MA09 presence/metrics, and MA12 shutdown races; alias/canonical and simultaneous resource-name collisions; advanced custom-context semantics; unsupported JSON/serialization and storage error cases; and exact clock boundary advancement. A known `Future exception was never retrieved` diagnostic remains for an expected workflow failure (see [backlog item](../backlog/resource-stream-unobserved-exceptions.md)); the latest run also emitted runtime/deprecation and teardown warnings, which are not additional pytest failures.
 
 ### Known implementation issues
 
-- **TK04 blockers resolved:** The user fixed `get_id` to recursively normalize tuples, resolving replay initialization's unhashable kwargs dictionary. The subsequent timeout was a test coordination error, not evidence of a replay-gating defect: the live history placed producer two's start after producer one's put, but replay's host waited for producer two's attempt signal before releasing producer one. Distinct body-readiness events now establish both task starts before either live put; fresh events are used on replay. TK04 passes without weakening its ordering assertions. Earlier failed runs also emitted pending-task/`coroutine ignored GeneratorExit` teardown diagnostics; their independent cause was not established, and they were not reported in the latest successful combined run.
+- **TK04 blockers resolved:** The user fixed `get_id` to recursively normalize tuples, resolving replay initialization's unhashable kwargs dictionary. The subsequent timeout was a test coordination error, not evidence of a replay-gating defect: distinct body-readiness events now establish both task starts before either live put; fresh events are used on replay. TK04 passes without weakening its ordering assertions.
 - **Unobserved resource-stream exception Future:** Expected workflow failures can emit `Future exception was never retrieved` even though the test catches the workflow exception. Cause and desired behavior are recorded in [the backlog item](../backlog/resource-stream-unobserved-exceptions.md); unresolved.
-- **Workflow return value:** The first delegate reported that awaiting `Workflow` drops the workflow function's returned value. Current step/task tests assert results as received inside workflow code rather than claim workflow-result coverage. Independently verify/address this when implementing WF01; it is not resolved by passing task tests.
-- **Logging fixed:** `TaskFieldFilter` in `src/quest/logs.py` now catches `RuntimeError` from `asyncio.current_task()` when there is no running loop and uses `'-'` for the task field. The previous test-command workaround was removed; there was no suppression code in the test files themselves.
+- **Logging fixed:** `TaskFieldFilter` in `src/quest/logs.py` catches `RuntimeError` from `asyncio.current_task()` when there is no running loop and uses `'-'` for the task field.
+
 
 ### Decisions and working practices established so far
 
@@ -55,19 +64,18 @@ This is a scenario inventory for a new suite in `quest_test/`, organized around 
 Basis: `.agents/remember/quest-design.md`, the current public exports, current `src/quest/` code to identify available operations, and consumer examples in `src/demos/`. Neither `quest_test/v3/` nor `src/v3/` was read. The plan began as an inventory; implementation progress is tracked above.
 
 - Exercise Quest through imports from `quest` only. Do not import internal historians, ledgers, serializers, resource managers, or replay machinery.
-- Use real async execution, real persistence, and real replay. Do not mock the machinery whose behavior is under test.
+- Use real async execution and replay; use `InMemoryBlobStorage` by default for same-process reconstruction, sharing the same storage instance across attempts. Use `LocalFileSystemBlobStorage` when a test specifically needs interprocess persistence or intentionally covers that storage backend. Do not mock the machinery whose behavior is under test.
 - Every test must include a scenario comment and concise play-by-play comments, following `quest_test/test_step.py` as the style reference. Explain the meaningful execution phases and ordering, test-host coordination/observation, interruption and reconstruction/replay where relevant, and what the final assertions demonstrate. Retain scenario comments; do not narrate obvious Python or duplicate the test's code.
 - Assert observable outcomes: results, exceptions, snapshots, available actions, routing, persisted recovery, and actual side-effect counts. Avoid assertions about private fields, internal record encodings, hash names, or incidental scheduling.
 - Use `asyncio.Event` or queues as test-host coordination barriers, not arbitrary sleeps. Put bounded timeouts around waits so regressions fail rather than hang. Workflow operations that need durable ordering must use Quest-managed primitives.
 - Test deterministic reconstruction by rebuilding ordinary local variables, not by expecting Python instruction-pointer restoration.
-- For replay scenarios, use fresh `Workflow`, `PersistentHistory`, and storage objects. Include genuinely separate-process tests: same-process reconstruction alone does not prove durability.
-- Use temporary directories and independent namespaces. A real append-only file can serve as an external side-effect witness across processes; it is test instrumentation, not a replacement for Quest persistence.
+- For same-process replay, create fresh `Workflow` and `PersistentHistory` objects while retaining the same `InMemoryBlobStorage` object and namespace; fresh in-memory storage cannot rehydrate prior history. Use fresh host gates/events and execution-owned resources per attempt. For cross-process recovery, use `LocalFileSystemBlobStorage` and temporary directories. A real append-only file can serve as an external side-effect witness across processes; it is test instrumentation, not a replacement for Quest persistence.
 - Cover normal and caught-exception cleanup, suspension, and restart where relevant. Do not assume suspension is permanent cancellation.
 - Requirements from the design document are intended assertions even if the implementation currently fails them. Unsettled behavior is collected under **Contract questions**, not silently adopted from the implementation.
 
 Scenario IDs below are stable references; one scenario may require several parameterized cases. Suggested files are organizational guidance, not a requirement to create one file per export.
 
-Review pass: each of the 16 test-domain sections received an independent delegate review, reconciled against the design and practical coverage needs. **Covered by** entries retain IDs for traceability but do not request separate tests; **optional** entries are extensions, and **contract-gated** entries await an author decision. Unmarked scenarios are baseline coverage. Reuse tests across related IDs rather than repeating setup or creating a test for every bullet. Real disk-backed recovery tests must use `LocalFileSystemBlobStorage`; focused list-backed replay tests remain useful.
+Review pass: each of the 16 test-domain sections received an independent delegate review, reconciled against the design and practical coverage needs. **Covered by** entries retain IDs for traceability but do not request separate tests; **optional** entries are extensions, and **contract-gated** entries await an author decision. Unmarked scenarios are baseline coverage. Reuse tests across related IDs rather than repeating setup or creating a test for every bullet. Default same-process replay to shared `InMemoryBlobStorage`; reserve `LocalFileSystemBlobStorage` for interprocess recovery and intentional storage-backend coverage. List-backed histories remain appropriate for focused replay when persistence itself is not under test.
 
 ## 1. `step` — `quest_test/test_step.py`
 
@@ -97,7 +105,7 @@ Review pass: each of the 16 test-domain sections received an independent delegat
 
 - **SA01 — Scope:** Enter a state context, observe the initial value, use `get`/`set`, and observe removal on exit.
 - **SA02 — Values:** Set a small representative selection of scalar, empty, and nested values; reads and snapshots agree. State is reconstructed by workflow code, not independently restored as a persisted object; disk/type fidelity belongs to PH06 and contract question 6.
-- **SA03 — Visibility:** A compact state-focused case checks public/private scope and internally usable but externally absent `external=False` state. Follow the agreed public-resource selection convention; ID01–ID03 own the broader identity/role combinations.
+- **SA03 — Visibility:** A compact state-focused case checks public/private scope and internally usable but externally absent `external=False` state. Resource streams expose only resources belonging to the identities explicitly selected (including `None` when public resources are wanted); ID01–ID03 own the broader identity/role combinations. Empty and duplicate selections remain contract-gated.
 - **SA04 — Independence:** Equal names under different identities and different names under one identity do not interfere.
 - **SA05 — Replay:** Rebuild state through recorded reads/writes across suspension and verify the current value. WF10 owns the detailed no-historical-publication assertion.
 - **SA06 — Lifetime cleanup:** Normal exit and a caught exception remove state; a later phase can reuse the same identity/name without stale state leaking.
@@ -110,7 +118,7 @@ Review pass: each of the 16 test-domain sections received an independent delegat
 - **AC03 — Identity scope:** Invoke the correct identity/name combination; other identities cannot access the action. A shared role permits callers presenting that role to use it.
 - **AC04 — Hidden action:** `external=False` actions are not advertised and cannot be externally invoked merely by knowing their names. Standalone `Action` has no public internal-invoke method; calling its original callable directly would bypass action routing. RE03–RE04 cover tracked internal invocation through decorated resource methods.
 - **AC05 — Invocation failure:** The callable raises; only that invocation fails. The workflow remains usable and can accept a later valid invocation.
-- **AC06 — Request recovery:** A request submitted through `Workflow.invoke_action` and interrupted after durable acceptance completes through replay using real persistent history. A published confirmation supports a lost-response caller; there is no invocation-result lookup API. CX04 extends this with manager discovery and nested steps, rather than repeating all variants here.
+- **AC06 — Request recovery:** A request submitted through `Workflow.invoke_action` and interrupted after acceptance completes through same-process replay using shared in-memory storage. A published confirmation supports a lost-response caller; there is no invocation-result lookup API. This does not prove JSON round-trip, disk, or crash guarantees. CX04 extends this with manager discovery and nested steps, rather than repeating all variants here.
 - **AC07 — Withdrawal race:** Two callers observe an action; the first invocation causes the workflow to withdraw it before the second invocation. The second fails gracefully, without reviving the resource or failing the workflow.
 - **AC08 — Awaiting action bodies:** Use an action that yields while executing alongside another invocation. Assert application-defined synchronization and valid outcomes, not blanket atomicity across awaits.
 - **AC09 — Replay gate:** A known external action cannot be invoked before reconstruction has finished, even if its registration has already been replayed internally.
@@ -144,14 +152,14 @@ These are separate exports exercised together because `action` decorates resourc
 - **IQ01 — Correlation:** `put(item)` returns an identity and the workflow's `get()` yields that same identity with the same item.
 - **IQ02 — Uniqueness:** Multiple submissions to the queue, including equal payloads, produce distinct identities. Do not assert UUID formatting or derive authentication guarantees from identity generation.
 - **IQ03 — Targeted continuation:** Publish subsequent state/actions under the returned identity. That submitter can access them; other submitter identities cannot.
-- **IQ04 — Replay stability:** Capture an externally returned identity, suspend before consumption, reopen real persistent history, and verify the consumed pair retains that identity. Do not require a separate IdentityQueue-only subprocess test.
+- **IQ04 — Replay stability:** Capture an externally returned identity, suspend before consumption, and replay with fresh workflow/history objects over the same in-memory storage; verify the consumed pair retains that identity. This is not a serialization or disk-recovery claim. Do not require a separate IdentityQueue-only subprocess test.
 - **IQ05 — Identity-preserving delivery:** Verify put is exposed and get is hidden, plus one small FIFO/backlog or controlled concurrent-submission case that could detect swapped identity/item pairs. Do not repeat Queue's generic blocking, cleanup, and concurrency matrix.
 
 ## 8. `IDENTITY` — identity cases across surface tests
 
 `IDENTITY` is a public type alias, not an independent runtime service. Test its meaning through actual resources rather than testing Python's type-alias representation.
 
-- **ID01 — Public:** `None` resources are available as public resources to every observer under the intended resource-stream identity-selection convention.
+- **ID01 — Public:** `None` denotes the public identity, but resource streams select identities explicitly; include `None` to observe public resources. Automatic inclusion for other selections is not the convention.
 - **ID02 — Private:** String identities scope resources; knowing another identity's resource name does not expand the presented scope.
 - **ID03 — Roles and unions:** A view presenting multiple identities sees the appropriate combined surface; multiple callers presenting one role share its resources.
 - **ID04 — Namespaces (covered by AL06):** Routing identifiers and resource identities have distinct roles. Identical text must not grant resource scope, but alias-versus-canonical-ID collision policy remains contract-gated.
@@ -172,8 +180,8 @@ Authentication and entitlement to present an identity belong to the hosting appl
 
 - **TI01 — Clock interoperability:** `get_current_timestamp()` values can be compared with `when()` values and used as release boundaries without timezone/type errors. Basic successive clock reads are comparable; do not assume strict monotonicity of a wall clock.
 - **TI02 — Fresh execution:** With no history remaining, `when()` reports current time, bounded by surrounding real clock reads rather than an exact expected timestamp.
-- **TI03 — Replay time:** While events remain, `when()` follows the design's recorded-event time definition, not the restart's wall-clock time.
-- **TI04 — Catch-up transition:** Once the final historical event is replayed, `when()` switches to current time. Extend TI03 with representative step/task/resource events rather than a Cartesian boundary matrix. Exact event advancement/inclusivity awaits contract question 10.
+- **TI03 — Replay time:** While history remains to replay, `when()` reports the timestamp of the most recently replayed event, not the restart's wall-clock time.
+- **TI04 — Catch-up transition:** Once replay catches up and no historical event remains, `when()` switches to current time (including a fresh-history `None.done` state). Extend TI03 with representative step/task/resource events rather than a Cartesian boundary matrix. Exact event advancement/inclusivity awaits contract question 10.
 - **TI05 — Compatible code release:** Histories paused at different points run compatible old branches while replaying and new branches for new execution after a release timestamp. Include a fresh workflow started after the release.
 - **TI06 — Multiple releases (optional):** Two compatible releases over multiple restarts can extend TI05 if migration complexity warrants it; the baseline is one compatible deployment at different history positions.
 - **TI07 — Incompatible change:** A time branch selecting a history-incompatible path produces a replay mismatch rather than silently accepting it.
@@ -197,7 +205,7 @@ Authentication and entitlement to present an identity belong to the hosting appl
 
 - **MA01 — Start and route:** Start different workflow types with distinct IDs and arguments; route streams and action invocations to the intended workflow.
 - **MA02 — Active duplicates:** Reject a duplicate active workflow ID without disturbing the original workflow.
-- **MA03 — Manager restart:** Exit with unfinished workflows, reconstruct the manager with fresh factories/history/storage objects, and verify all unfinished workflows resume with their original type and arguments.
+- **MA03 — Manager restart:** Exit with unfinished workflows, reconstruct the manager with fresh factories and history objects over the same in-memory storage instance, and verify unfinished workflows resume with their original type and arguments. MA13 separately covers abrupt cross-process discovery with filesystem storage.
 - **MA04 — Isolation:** Use a small set of workflows at different progress points, including one failure (MA11), and verify unaffected execution/recovery. Test distinct manager namespaces sharing one storage root once here; PH03 separately checks history namespaces.
 - **MA05 — Outcomes:** While running, result retrieval waits and returns the eventual value or raises the workflow exception.
 - **MA06 — Retention:** With `delete_on_finish=False`, retrieve successful results and reconstructable exceptions repeatedly, including after a fresh-process restart.
@@ -235,11 +243,11 @@ Authentication and entitlement to present an identity belong to the hosting appl
 - **BS04 — Deletion:** Delete an existing blob, verify absence, and recreate it successfully.
 - **BS05 — Reopening:** Fresh storage instances read the same values. Existing disk-backed manager/process tests supply cross-process coverage; a storage-only subprocess test is optional, not another baseline harness.
 - **BS06 — Value independence:** With one nested mutable value, mutate the original input and a decoded read result, then verify a later read still returns the stored value.
-- **BS07 — Real integration (suite-level rule):** Required disk-backed history/manager restart scenarios use this real storage, not an in-memory substitute. This is a fixture/coverage choice, not a separate storage test.
+- **BS07 — Real integration (suite-level rule):** Tests that intentionally cover filesystem-backed recovery use this real storage, not an in-memory substitute. Same-process replay defaults to shared `InMemoryBlobStorage`; neither memory nor list-backed tests prove JSON/disk/crash behavior.
 
 ## 16. Cross-feature scenarios — `quest_test/test_integration.py` and `quest_test/test_process_recovery.py`
 
-These complement the feature tests; do not duplicate every feature across every axis. Prioritize CX01–CX04 and CX09. Other entries identify shared coverage or optional consumer examples, not additional mandatory end-to-end suites. Manager-based recipes depend on the serializer setup decision.
+These complement the feature tests; do not duplicate every feature across every axis. Prioritize CX01–CX04 and CX09. Other entries identify shared coverage or optional consumer examples, not additional mandatory end-to-end suites. Manager tests can use the publicly exported `NoOpSerializer`; separate custom-type serialization coverage is not part of these 16 suites.
 
 - **CX01 — Durable conversation:** A loop consumes queue input, rebuilds local conversation history, and calls a recorded model-like step with a real side-effect witness. Restart across turns without re-requesting consumed input or repeating completed calls. No real model service is necessary.
 - **CX02 — Multi-user phased interaction:** Public `IdentityQueue` enrollment leads to a private participant phase. Recover once across this transition and verify the returned identity scopes the current interface. Add concurrency/shared-role confirmation only if it closes a gap; do not require restart in every phase of a game-like mega-test.
@@ -323,7 +331,7 @@ Use function scope by default so tests do not share mutable history, gates, or r
 | --- | --- |
 | `tmp_path` | Use pytest's existing temporary-directory fixture; no custom replacement needed |
 | `history` | A fresh plain list reused across successive workflow instances within one test |
-| `storage` | Real `LocalFileSystemBlobStorage` rooted under `tmp_path` |
+| `storage` | `InMemoryBlobStorage` by default; use `LocalFileSystemBlobStorage` rooted under `tmp_path` for interprocess persistence or intentional filesystem-backend coverage |
 | `history_factory` | Open fresh `PersistentHistory` instances for explicit namespaces; reopening a namespace preserves its persisted history |
 | `gate_factory` | Create independent gates for named phases or tasks, with fresh gates per execution attempt |
 | `effect_log` | Record real body-execution attempts; use a list in-process and a file-backed witness across processes |
@@ -331,9 +339,9 @@ Use function scope by default so tests do not share mutable history, gates, or r
 | `manager_factory` | Construct managers with explicit workflow registrations, namespaces, retention policy, and serializer setup |
 | `process_runner` | Own subprocesses, checkpoint IPC, output capture, bounded waits, and cleanup |
 
-Do not begin with an automatically entered, shared `Workflow` fixture: recovery scenarios need distinct instances, and their lifetimes are part of the demonstration. A list-backed history proves replay behavior, not JSON serialization or filesystem durability. Keep the list and persistent-storage options explicit rather than automatically running every scenario against every backend.
+Do not begin with an automatically entered, shared `Workflow` fixture: recovery scenarios need distinct instances, and their lifetimes are part of the demonstration. For same-process recovery, share one `InMemoryBlobStorage` instance across fresh histories; constructing a new memory store loses the prior history. A list-backed history and in-memory replay prove neither JSON serialization nor filesystem durability. Use filesystem storage only for interprocess recovery or intentional backend coverage, and never treat a fresh empty memory store as recovery.
 
-The manager fixture must use the agreed public/application-owned serializer setup; it must not bypass that open question by importing an internal serializer. Test-owned logs, gates, factories, and subprocess communication are instrumentation, not mocks of Quest's execution machinery.
+Manager helpers use the public `NoOpSerializer` unless a scenario specifically tests another public serializer. Do not import internal serializer implementations. Test-owned logs, gates, factories, and subprocess communication are instrumentation, not mocks of Quest's execution machinery.
 
 ### Small shared helpers
 
@@ -358,23 +366,23 @@ Each recipe should show a minimal public-API example, synchronization points, ex
 | Abrupt-process recovery | Synchronize the child at a known application boundary, terminate without cleanup, start a new process, and inspect progress/effect witnesses | MA13, CX04, CX09 |
 | Compatible workflow replacement | Run old code to selected event boundaries, record a real release timestamp, and resume compatible time-branched code | TI05–TI06, CX07 |
 
-Start with gates, list history, real filesystem storage, an effect witness, and snapshot-predicate waiting. Add manager and subprocess helpers as those tests arrive. Extract repeated mechanics after their shape is clear rather than building a general-purpose “run, interrupt, replay, assert” framework.
+Start with gates, list history or shared in-memory storage, an effect witness, and snapshot-predicate waiting. Use real filesystem storage for interprocess tests or intentional backend coverage. Add manager and subprocess helpers as those tests arrive. Extract repeated mechanics after their shape is clear rather than building a general-purpose “run, interrupt, replay, assert” framework.
 
 ## 18. Contract questions before turning affected scenarios into assertions
 
 These do not block the rest of the inventory. Discuss one at a time with the author when implementing the affected tests.
 
-1. **Public serializer setup:** `WorkflowManager` requires a serializer, but no serializer implementation is exported from `quest`. Should tests provide a small application-owned JSON pass-through serializer, or should a supported implementation become public? Do not solve this by importing a private serializer.
-2. **Public identity convention:** Does `resource_stream([actor])` automatically include public (`None`) resources, or must callers supply `[None, actor]`? What should empty and duplicate identity selections do? Public visibility must be tested with the intended convention.
-3. **Group context guarantees:** Does `these` promise contextlib-style cleanup after partial entry failure, reverse exit order, synchronous context support, exception suppression, or contexts whose enter result differs from the context object? Test only the agreed guarantees; ordinary resource cleanup remains required.
+1. **Public serializer setup — resolved:** Serializer interfaces and implementations including `NoOpSerializer`, `MasterSerializer`, `StepSerializer`, and `TypeSerializer` are publicly exported from `quest`; manager tests use `NoOpSerializer`. This resolves how tests construct a manager without private imports. It does not establish custom-type, JSON-fidelity, or persistence guarantees; the 16 suites have no dedicated `MasterSerializer`/custom-type/protocol suite.
+2. **Public identity selection — partly resolved:** Resource streams expose only resources matching explicitly selected identities; `None` is the ordinary public identity, so include it to observe public resources (e.g. `[None, actor]`). There is no automatic public inclusion for `[actor]`. Empty and duplicate identity selection behavior remains undecided.
+3. **Group context guarantees — partly resolved:** Ordinary Quest resources and mixed resource/ordinary-value groups are tested for association and scoped cleanup (TH03/TH06). Still undecided: contextlib-style cleanup after partial entry failure, reverse exit order, synchronous contexts, exception suppression, custom contexts whose enter result differs from the context object, and other advanced context semantics.
 4. **Collisions and reuse:** What happens when simultaneously active state/actions share an identity/name, an alias equals a canonical workflow ID, or a new workflow uses an ID with a retained outcome? Rejection, replacement, and shadowing must not be inferred from dictionaries.
-5. **Persistence failure boundaries:** What durability is promised if interruption occurs during a filesystem write or between history/manager index writes? Distinguish established replay guarantees from filesystem atomicity/fsync, corruption recovery, and unsupported concurrent writers. Abrupt-stop tests should first synchronize at completed durable operations.
-6. **JSON and error boundaries:** What exact JSON value/type fidelity is promised (tuples, non-string dictionary keys, null, non-finite numbers), and how are unsupported values or unreconstructable exceptions reported? Include dict results resembling serialized exceptions to ensure ordinary results are not misclassified once the encoding contract is settled.
+5. **Persistence failure boundaries:** MA13 establishes a specific manager-registration discovery gap on abrupt process exit (tracked in [revisit-persistence](../backlog/revisit-persistence.md)); it does not establish other write-failure causes. What durability is promised if interruption occurs during a filesystem write or between history/manager index writes? Distinguish replay and verified process-recovery behavior from filesystem atomicity/fsync, corruption recovery, and unsupported concurrent writers. Abrupt-stop tests should first synchronize at completed durable operations.
+6. **JSON and error boundaries — partly exercised, not fully settled:** Filesystem tests cover representative JSON-compatible round trips and reconstructable exception flows. What exact value/type fidelity is promised (tuples, non-string dictionary keys, null, non-finite numbers), and how are unsupported values or unreconstructable exceptions reported? Include dict results resembling serialized exceptions to ensure ordinary results are not misclassified once the encoding contract is settled.
 7. **Raw history API:** Are user-created history entries and their field schema part of the supported public API, or should `PersistentHistory` primarily be tested through `Workflow`? What are missing-entry removal and repeated-clear semantics?
-8. **Manager lifecycle and inspection:** When does deletion become durable, does it override outcome retention for a running workflow, and what does returning from manager exit guarantee? Which operations resolve aliases? Does `has_workflow` include retained outcomes, and do metrics describe active workflows, retained outcomes, or both? Do not conflate manager deletion with a general permanent-cancellation facility.
-9. **Terminal streams:** Active streams must close/fail as designed. What should opening a new stream for an already completed/retained workflow do, and what is an observer meant to see when a workflow is suspended rather than completed?
-10. **Timestamp precision:** The design defines replay event-time behavior. Confirm boundary inclusivity and which event advances `when()` before writing exact timestamp assertions; require comparison compatibility, not undocumented strict clock monotonicity.
-11. **Storage errors and keys:** Are missing reads/deletes errors or idempotent operations, which keys are valid, and what is the expected response to corrupt JSON or I/O failures? Path confinement/security cases depend on whether keys are trusted or externally supplied.
+8. **Manager lifecycle and inspection — partly covered:** MA07 tests ordinary completion/deletion policy and retained-outcome removal; graceful restart and fresh-process retained outcomes pass. Still contract-gated: active-workflow deletion and its retention/restart behavior, presence semantics (`has_workflow`) and metrics, alias operation scope, and shutdown/completion races or durability guarantees. Do not conflate manager deletion with a general permanent-cancellation facility.
+9. **Terminal streams — partly covered:** Active streams close on completion and propagate terminal workflow failure in passing WF09 coverage. What should opening a new stream for an already completed/retained workflow do, and what is an observer meant to see when a workflow is suspended rather than completed?
+10. **Timestamp precision — partly resolved:** During replay `when()` reports the most recently replayed event timestamp; after catch-up (including fresh history with `None.done`) it reports current time. Exact event advancement/boundary inclusivity remains to be confirmed before exact-boundary assertions; require comparison compatibility, not undocumented strict clock monotonicity.
+11. **Storage errors and keys — happy paths covered:** BS01–BS06 cover representative operations and JSON round trips. Still undecided: missing read/delete semantics, valid key constraints, corrupt JSON and I/O failure behavior, and path confinement/security when keys are externally supplied.
 12. **Use outside workflow context:** Which authoring operations should reject calls without an active workflow/manager context, and is a public error contract intended? Avoid freezing incidental `ContextVar` errors.
 
 ## Suggested implementation order

@@ -223,8 +223,8 @@ class WorkflowManager:
 
         return self._get_workflow(workflow_id).resource_stream(identity)
 
-    async def invoke_action(self, workflow_id: str, name: str, identity, action, *args, **kwargs):
-        return await self._get_workflow(workflow_id).invoke_action(name, identity, action, *args, **kwargs)
+    async def invoke_action(self, workflow_id: str, identity, action_name, *args, **kwargs):
+        return await self._get_workflow(workflow_id).invoke_action(identity, action_name, *args, **kwargs)
 
     async def register_alias(self, alias: str, workflow_id: str):
         if alias not in self._alias_dictionary:

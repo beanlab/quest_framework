@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from quest import Action, LocalFileSystemBlobStorage, PersistentHistory, State, Workflow, step
+from quest import Action, InMemoryBlobStorage, PersistentHistory, State, Workflow, step
 from testing_utils import (
     next_snapshot as _next_snapshot,
     snapshot_matching as _snapshot_matching,
@@ -195,17 +195,17 @@ async def test_action_failure_is_invocation_only_and_workflow_remains_usable():
 
 
 @pytest.mark.asyncio
-async def test_persisted_accepted_action_request_recovers_and_confirms(tmp_path):
-    # Scenario AC06: after invoke_action returns its task, the request is durably
-    # accepted. Interrupt while its body is unfinished; fresh public workflow,
-    # history, and storage objects replay it and publish confirmation. The caller
-    # uses confirmation rather than an individual lost-response lookup.
-    root = tmp_path / "action-history"
+async def test_accepted_action_request_recovers_and_confirms():
+    # Scenario AC06: after invoke_action returns its task, the request is accepted.
+    # Interrupt while its body is unfinished; fresh public workflow and history
+    # objects reuse the same in-memory storage and replay it. The caller uses
+    # confirmation rather than an individual lost-response lookup.
+    storage = InMemoryBlobStorage()
     executions = []
     attempts = asyncio.Queue()
 
     def fresh_history():
-        return PersistentHistory("pending-action", LocalFileSystemBlobStorage(root))
+        return PersistentHistory("pending-action", storage)
 
     async def workflow():
         gate = asyncio.Event()
@@ -246,7 +246,7 @@ async def test_persisted_accepted_action_request_recovers_and_confirms(tmp_path)
             # before its result/confirmation can be observed.
         # A fresh run must reconstruct this accepted, unfinished request.
 
-    # New workflow/history/storage objects rebuild resources and replay the request.
+    # A new workflow/history rebuilds resources and replays using shared storage.
     async with Workflow("action-persistent", workflow, storage=fresh_history()) as resumed:
         # Wait for this execution's new controls and body entry before opening a
         # stream whose initial view also waits for replay completion.

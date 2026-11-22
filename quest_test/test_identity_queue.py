@@ -4,7 +4,7 @@ import pytest
 
 from quest import (
     IdentityQueue,
-    LocalFileSystemBlobStorage,
+    InMemoryBlobStorage,
     PersistentHistory,
     Action,
     State,
@@ -110,18 +110,18 @@ async def test_returned_identity_scopes_followup_state_and_action():
 
 
 @pytest.mark.asyncio
-async def test_externally_returned_identity_survives_persistent_replay(tmp_path):
+async def test_externally_returned_identity_survives_replay():
     # Scenario IQ04: capture the external put result, suspend before the
-    # workflow consumes it, and reopen disk-backed history with fresh workflow,
-    # storage, and history objects. The recovered pair must retain that identity.
-    root = tmp_path / "identity-history"
+    # workflow consumes it, and replay with fresh workflow/history objects over
+    # the same in-memory storage. The recovered pair retains that identity.
+    storage = InMemoryBlobStorage()
     ready = asyncio.Event()
     consume = asyncio.Event()
     consumed = []
     submitted = {"participant": "persistent-user"}
 
     def fresh_history():
-        return PersistentHistory("identity-queue-replay", LocalFileSystemBlobStorage(root))
+        return PersistentHistory("identity-queue-replay", storage)
 
     async def workflow():
         async with IdentityQueue(None, "persistent") as queue:

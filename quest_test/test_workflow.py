@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from quest import Action, LocalFileSystemBlobStorage, PersistentHistory, State, Workflow, step
+from quest import Action, InMemoryBlobStorage, PersistentHistory, State, Workflow, step
 from testing_utils import Gate, next_snapshot, snapshot_matching, wait_for, wait_for_gate
 
 
@@ -69,10 +69,11 @@ async def test_workflow_task_handle_success_and_failure_match_workflow_await():
 
 
 @pytest.mark.asyncio
-async def test_workflow_suspend_and_reopen_real_persistent_history(tmp_path):
+async def test_workflow_suspend_and_reopen_shared_memory_history():
     # Scenario WF03: a completed step's effect survives clean suspension, while
-    # workflow-local values are deterministically rebuilt with fresh resources.
-    root, effects, reconstructed = tmp_path / "history", [], []
+    # workflow-local values are rebuilt with fresh resources over shared in-memory
+    # storage. This verifies replay, not JSON serialization or disk durability.
+    storage, effects, reconstructed = InMemoryBlobStorage(), [], []
     gate = Gate()
 
     @step
@@ -87,7 +88,7 @@ async def test_workflow_suspend_and_reopen_real_persistent_history(tmp_path):
         return {"local": local, "suffix": suffix}
 
     def fresh_history():
-        return PersistentHistory("wf-reopen", LocalFileSystemBlobStorage(root))
+        return PersistentHistory("wf-reopen", storage)
 
     async with Workflow("wf-reopen", workflow, "prefix", suffix=None, storage=fresh_history()):
         await wait_for_gate(gate)
@@ -102,12 +103,12 @@ async def test_workflow_suspend_and_reopen_real_persistent_history(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_workflow_multiple_recoveries_do_not_repeat_completed_effects(tmp_path):
-    # Scenario WF04: persist the workflow at two successive checkpoints. Each
-    # attempt reopens the same namespace from disk through fresh public storage
-    # objects, gates, and events; completed effects replay without re-execution
-    # while the workflow's local reconstruction runs once per attempt.
-    root, effects, visited = tmp_path / "history", [], []
+async def test_workflow_multiple_recoveries_do_not_repeat_completed_effects():
+    # Scenario WF04: retain history across two successive checkpoints. Each
+    # attempt creates fresh workflow/history objects and gates over shared
+    # in-memory storage; completed effects replay without re-execution while
+    # local reconstruction runs once per attempt. This is not disk recovery.
+    storage, effects, visited = InMemoryBlobStorage(), [], []
     gates = {"one": Gate(), "two": Gate()}
 
     @step
@@ -124,13 +125,13 @@ async def test_workflow_multiple_recoveries_do_not_repeat_completed_effects(tmp_
         assert await effect("third") == "third"
 
     def fresh_history():
-        return PersistentHistory("wf-recoveries", LocalFileSystemBlobStorage(root))
+        return PersistentHistory("wf-recoveries", storage)
 
     # Attempt 1 completes the first effect and is suspended at checkpoint one.
     async with Workflow("wf-recoveries", workflow, storage=fresh_history()):
         await wait_for_gate(gates["one"])
 
-    # Attempt 2 rebuilds local state, recovers the first effect from disk, then
+    # Attempt 2 rebuilds local state, recovers the first effect from shared storage, then
     # completes the second effect and is suspended at checkpoint two.
     gates = {"one": Gate(), "two": Gate()}
     async with Workflow("wf-recoveries", workflow, storage=fresh_history()):
@@ -139,7 +140,7 @@ async def test_workflow_multiple_recoveries_do_not_repeat_completed_effects(tmp_
         await wait_for_gate(gates["two"])
 
     # Attempt 3 rebuilds again and recovers both completed effects before the
-    # final step completes. It uses a third fresh history/storage pair as well.
+    # final step completes with a third fresh history and the same storage object.
     gates = {"one": Gate(), "two": Gate()}
     gates["one"].release.set()
     gates["two"].release.set()

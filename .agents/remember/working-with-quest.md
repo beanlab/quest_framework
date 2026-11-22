@@ -160,7 +160,7 @@ Tests should distinguish handled child failure, unhandled awaited child failure,
 - Preserve history across attempts; create a fresh `Workflow` each time and reconstruct workflow-owned resources inside it.
 - Give every attempt fresh test-host gates/events. Otherwise a previously released event can bypass the intended checkpoint.
 - The test host may retain execution witnesses for comparison. These are instrumentation, not durable application state.
-- A list-backed history proves in-process replay behavior, not serialization or cross-process durability. Use fresh persistent-history/storage objects for disk recovery and genuinely separate processes for cross-process claims.
+- Default same-process replay tests to `InMemoryBlobStorage`: retain the same storage object and namespace while constructing fresh `Workflow` and `PersistentHistory` objects, fresh host gates, and fresh execution-owned resources. A new in-memory storage object is empty and cannot recover prior history. `InMemoryBlobStorage` deep-copies values, but it is not the JSON backend: memory and list-backed tests do not prove JSON representation fidelity, disk persistence, or crash durability. Use `LocalFileSystemBlobStorage` only when interprocess recovery or intentional filesystem-backend coverage is needed; use separate processes for cross-process claims.
 - Graceful context exit and abrupt process termination exercise different boundaries. A checkpoint inside a step does not establish recorded completion of that step.
 
 ### Coordination and assertions

@@ -3,9 +3,10 @@ from functools import wraps
 from types import MethodType
 from typing import Self
 
-from quest.core.historian import find_historian
-from quest.core.resources import IDENTITY
-from quest.core.utils import get_function_name
+from ..core.historian import find_historian
+from ..core.resources import IDENTITY
+from ..core.suspension import is_suspension
+from ..core.utils import get_function_name
 
 
 # Two things need to be tracked for actions:
@@ -40,7 +41,8 @@ class State:
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        await self._historian.remove_state(self._identity, self._name)
+        if not is_suspension(exc_val):
+            await self._historian.remove_state(self._identity, self._name)
 
     async def get(self):
         # Called to publish value in workflow surface
@@ -133,6 +135,9 @@ class Resource:
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if is_suspension(exc_val):
+            return
+
         historian = find_historian()
 
         for attr_name, (action_name, method) in self._original_actions.items():

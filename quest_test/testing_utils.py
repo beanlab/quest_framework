@@ -2,6 +2,22 @@
 
 import asyncio
 
+from quest import InMemoryBlobStorage, NoOpSerializer, PersistentHistory, WorkflowManager
+
+
+def in_memory_manager(storage, namespace, workflows):
+    """Build a manager whose history factory shares the supplied memory store."""
+    if storage is None:
+        storage = InMemoryBlobStorage()
+
+    def create_history(workflow_id):
+        return PersistentHistory(workflow_id, storage)
+
+    def create_workflow(workflow_type):
+        return workflows[workflow_type]
+
+    return WorkflowManager(namespace, storage, create_history, create_workflow, NoOpSerializer())
+
 
 class Gate:
     """A test-host checkpoint for deterministic interruption and release."""
