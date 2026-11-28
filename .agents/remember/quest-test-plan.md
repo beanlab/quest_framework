@@ -41,6 +41,8 @@ Latest full verification: `poetry run pytest -q -o log_cli=false quest_test/test
 
 ### Persistence refactor: current implementation and remaining work
 
+For the consolidated author decisions, implementation roadmap and next-session handoff, read [persistence-refactor-plan.md](persistence-refactor-plan.md). The summary here tracks test status and is not the full refactor plan.
+
 **Implemented — targeted History integration, not manager lifecycle redesign:**
 
 - `History` now has async `load`, atomic `apply(append=..., remove=...)`, and `clear`, plus a synchronous loaded `snapshot`. Snapshots and append results contain `HistoryRecord(key, value)` wrappers. Keys are opaque storage identities, distinct from logical task/step/resource IDs; core code retains them through replay and pruning rather than reconstructing keys or maintaining reverse lookup. `clear` remains in the interface; it is not required by execution, since `Ledger.clear` removes snapshot keys through `apply`.
