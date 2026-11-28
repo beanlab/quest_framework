@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from quest import Workflow, Queue, step, task
+from quest import ListHistory, Workflow, Queue, step, task
 from testing_utils import Gate, wait_for
 
 
@@ -69,7 +69,7 @@ async def test_partial_managed_task_replay_reconstructs_bodies_and_step_outcomes
     # Scenario TK03: sibling task bodies reconstruct after interruption. A
     # completed step supplies its recorded result, while an interrupted step
     # starts again and completes; both task results reach their awaiters.
-    history = []
+    history = ListHistory()
     executions = []
     ordinary_runs = []
     incomplete_gate = Gate()
@@ -142,7 +142,7 @@ async def test_controlled_task_interleaving_replays_queue_operation_order():
     # ordering. Replay uses the same recorded task/queue creation sequence but
     # reverses host release order; public Quest replay must retain operation
     # order from the original execution.
-    history = []
+    history = ListHistory()
     observed = []
 
     def fresh_events():
@@ -215,7 +215,7 @@ async def test_controlled_task_interleaving_replays_queue_operation_order():
 async def test_nested_managed_task_tree_and_repeated_function_calls_replay():
     # Scenario TK05: a task starts and awaits repeated child tasks using the
     # same function; each result remains associated with its own invocation.
-    history = []
+    history = ListHistory()
     bodies = []
     gate = Gate()
     branch_results = []
@@ -266,7 +266,7 @@ async def test_awaited_task_exception_is_caught_and_replayed_from_step():
     # Scenario TK06: a child task's recorded step exception is replayed, caught
     # by its awaiting parent, and permits workflow continuation. The task body
     # reconstructs, but the completed exceptional step body does not rerun.
-    history = []
+    history = ListHistory()
     attempts = []
     handled = []
     gate = Gate()

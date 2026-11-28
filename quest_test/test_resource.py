@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from quest import Resource, State, Workflow, action, step
+from quest import ListHistory, Resource, State, Workflow, action, step
 from testing_utils import snapshot_matching as _matching_snapshot, wait_for
 
 
@@ -89,7 +89,7 @@ async def test_resource_methods_route_internally_and_replay_nested_calls():
     # internal route, and one decorated method calls another. Reconstructing
     # after a completed step repeats ordinary method effects in recorded order,
     # while the completed step effect is not repeated; this is not method caching.
-    history = []
+    history = ListHistory()
     method_effects = []
     step_effects = []
     gate = asyncio.Event()
@@ -240,7 +240,7 @@ async def test_resource_phase_reuse_replays_current_implementation_only():
     # Scenario RE08: two resource phases reuse a resource name sequentially.
     # Replay rebuilds the finished first phase and publishes only the currently
     # active second phase, whose implementation must not be stale or confused.
-    history = []
+    history = ListHistory()
     invocations = []
     active = asyncio.Event()
     finish = asyncio.Event()

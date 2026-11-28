@@ -4,7 +4,7 @@ from contextvars import ContextVar
 from functools import wraps
 from typing import Callable
 
-from .history import History
+from .history import History, HistoryRecord
 from .ledger import Ledger, LedgerEntry
 from .replay_stream import ReplayStream
 from .resources import ResourceManager
@@ -17,6 +17,7 @@ from .tasks import TaskManager
 from .unique_ids import UniqueIdHandler
 from .utils import get_function_name
 from ..logs import current_task_id, quest_logger
+from ..persistence import ListHistory
 
 historian_context = ContextVar('historian')
 
@@ -71,15 +72,16 @@ class Historian:
         self._func = func
         self._args = args
         self._kwargs = kwargs
-        self._storage = storage if storage is not None else []
+        self._storage = storage if storage is not None else ListHistory()
         self._serializer = serializer
 
     async def __aenter__(self):
         self._unique_id_handler = UniqueIdHandler()
+        await self._storage.load()
         self._ledger = Ledger(self._storage)
         history = await self._ledger.get_records()
-        self._external_events = [event for event in history if event['entry_type'] == 'invoke']
-        self._other_events = [event for event in history if event['entry_type'] != 'invoke']
+        self._external_events = [event for event in history if event.value['entry_type'] == 'invoke']
+        self._other_events = [event for event in history if event.value['entry_type'] != 'invoke']
         self._replay_stream = ReplayStream(self._other_events)
         self._step_handler = StepHandler(self._ledger, self._unique_id_handler, self._replay_stream, self._serializer)
         self._task_manager = TaskManager(self._ledger, self._unique_id_handler, self._replay_stream)
@@ -169,13 +171,18 @@ class Historian:
         if not self._resource_manager.has_action(ident, name, external=True):
             raise ValueError(ident, name)
 
-        self._ledger.add_record(
-            self.external_task_id,
-            'invoke',
-            action_id := self._unique_id_handler.get_unique_id(self.external_task_id, name),
-            (action_id, ident, name, args, kwargs)
-        )
-        return self._external_invoke_action(action_id, ident, name, args, kwargs)
+        action_id = self._unique_id_handler.get_unique_id(self.external_task_id, name)
+
+        async def record_and_invoke():
+            await self._ledger.add_record(
+                self.external_task_id, 'invoke', action_id,
+                (action_id, ident, name, args, kwargs)
+            )
+            return await self._external_invoke_action(action_id, ident, name, args, kwargs)
+
+        # Preserve the synchronous Task-returning public API and its result.
+        # The action cannot start until its request has committed.
+        return asyncio.create_task(record_and_invoke(), name=action_id + '.submit')
 
     def _external_invoke_action(self, action_id, ident, name, args, kwargs) -> asyncio.Task:
         async def action(*_args, **_kwargs):
@@ -194,7 +201,7 @@ class Historian:
         )
         return task
 
-    async def _external_action_handler(self, external_action_records: list[LedgerEntry]):
+    async def _external_action_handler(self, external_action_records: list[HistoryRecord[LedgerEntry]]):
         # In live play, external events come from other tasks
         # During replay, we need to perform these actions again
         # Most events in the ledger are encountered through the natural flow of the code in replay.
@@ -205,7 +212,7 @@ class Historian:
         # So, this method looks through the ledger for records created by `invoke_external_action` to replay them.
         try:
             for record in external_action_records:
-                action_id, identity, name, args, kwargs = record['data']
+                action_id, identity, name, args, kwargs = record.value['data']
                 self._external_invoke_action(action_id, identity, name, args, kwargs)
 
         except Exception:
@@ -375,77 +382,3 @@ class Historian:
 
         # This raises a suspension cancellation on ALL tasks
         self._task_manager.signal_suspend()
-
-    # TODO - capture from the thoughts below the details that are still relevant to the current design
-    # Historian manages a ledger
-    # It runs a single task that waits for action invocations
-    # Each action is started on a new task with arg/kwarg remembered
-    # Replay simply kicks off these tasks in order.
-    # Perhaps: a queue provides action invocation requests; on replay the queue is repopulated with requests;
-    #  the external task grabs these replayed requests and runs them; each task starts, but is immediately gated
-    #  on the task start records and ultimately replay at the correct times.
-
-    # We need the idea of a core external action: it is run within the same task group as the core historian task.
-    # If any of these fail, they are all canceled together. The main workflow function should be core.
-    # Could a system include multiple core workflows in the same Historian scope?
-
-    # If the main workflow function is just a special action,
-    # should it be treated special besides being the first to be called?
-    # What identity should it be registered with?
-    # Or should Historian support invoking any provided function? `invoke(func, *args, **kwargs)` simply calls
-    #  the provided function within the context of the Historian.
-    # External actions (or internal actions) are just looking up a registered function by name and calling `invoke`.
-
-    # Each external action has the workflow ID + function name, uniquified. These are recorded as external events.
-    # Right at the start of replay, tasks are started for each external action from these records.
-    # These records are ignored when creating the record gates.
-    # These tasks are started immediately, but then gate on the start_task record at the beginning of each.
-
-    # We need special handling around the core workflow functions.
-    # Errors need to propagate to other core functions.
-    #  This involves running in the same task group and in signalling errors to the replay stream.
-    # When all core functions are successfully completed, we clean up the ledger.
-
-    # All external actions need arg/kwarg memory before the task is started.
-    # OR, we remember the args, kwargs in the external event record.
-    # Storing them in the record is more atomic. If a suspension happens before these are stored, we'd have a problem.
-
-    def init(self):
-        for event in self._ledger.get_records():  # get 'invoke' records
-            self._external_events.put(event)
-        create_task(self.event_handler)
-
-    async def event_handler(self):
-        async for event in self._external_events:
-            self.invoke(*event)
-
-    def invoke(self, func, *args, **kwargs) -> asyncio.Task:
-        # Remember args, kwargs in ledger
-        self._ledger.add_record(
-            self._get_current_task_id(),
-            'invoke',
-            self._unique_ids.get(get_function_name(func)),
-            (args, kwargs)
-        )
-        self._external_events.put((func, args, kwargs))
-        # Where does the Task come from?
-
-    async def main(self, func, *args, **kwargs):
-        self.schedule_external_event(func, args, kwargs)
-
-    # It may be that we're not far off already.
-    # Just make sure that some `run` logic is used in external event handling
-    # and that `run` uses external event to call the main function.
-
-    # We need to ensure that __init__ setups up the run to use the replay correctly
-    # Maybe this: calling run starts the external thread and posts to the event queue?
-
-    # The difference between the primary entry point and other external events is that
-    # The primary entry point is explicitly called on replay (this call is what starts the replay),
-    #  whereas other external events need to be kicked off by the historian from records in the ledger.
-    # Thus, all primary entry points would need to be invoked together at the beginning, otherwise
-    #  the subsequent events would need to be replayed by historian (you can't rely on outside the historian
-    #  to replay the other primary events at the right times).
-    # If they are all going to be invoked at the same time, then you might as well just have one function,
-    #  and it can be designed to do however many parallel tasks as desired.
-    # SO, we only need one primary task.

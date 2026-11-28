@@ -12,7 +12,7 @@ For test work, also read the implemented `quest_test/test_step.py` and `quest_te
 
 ### Implemented suites and latest verification
 
-All 16 root-level domain suites exist. Each row gives the collected case count, result of the latest explicit-path full run, and its principal inventory coverage. Counts include parameterized cases.
+The original 16 domain suites and two new history suites exist. Each row gives the collected case count, result of the latest root-level full run, and its principal inventory coverage. Counts include parameterized cases.
 
 | Suite | Cases | Latest run | Principal scenarios |
 | --- | ---: | --- | --- |
@@ -32,8 +32,37 @@ All 16 root-level domain suites exist. Each row gives the collected case count, 
 | `quest_test/test_these.py` | 12 | 12 passed | TH01–TH07 |
 | `quest_test/test_time.py` | 4 | 4 passed | TI01–TI05, TI07 |
 | `quest_test/test_workflow.py` | 10 | 10 passed | WF01–WF10, WF12 |
+| `quest_test/test_history.py` | 24 | 19 passed, 5 skipped | List/filesystem/SQL History contract, keyed pruning, bulk removal, reload, concurrency, pending-action recovery |
+| `quest_test/test_sql_history.py` | 1 | 1 passed | Real SQLite atomic mixed mutation and cache consistency after failure |
 
-Latest verification was `poetry run pytest -q -o log_cli=false` over those 16 explicit paths only (no `v3` discovery): **104 collected, 103 passed, 1 failed, 2 warnings**. The full run after the `datetime.utcnow()` fix confirms all datetime deprecation warnings are gone. Persistence (4/4), storage (9/9), integration (4/4), and process recovery (2/2) pass. `quest_test/testing_utils.py` is the shared helper module. It uses public `NoOpSerializer` and defaults manager/history helpers to shared `InMemoryBlobStorage`; filesystem storage is used intentionally for backend and separate-process cases.
+Latest full verification: `poetry run pytest -q -o log_cli=false quest_test/test_*.py` (shell expansion selects root-level files only, no `v3` discovery): **129 collected, 123 passed, 1 failed, 5 skipped**, in 10 seconds. The sole failure remains MA13. The five skips are PostgreSQL cases because `QUEST_TEST_POSTGRES_URL` is not configured; PostgreSQL is implemented but unverified. The run also emitted known `Future exception was never retrieved` diagnostics from intentional workflow-failure/replay-mismatch tests. No new test assertion failures were observed. This replaces the pre-refactor 104-case verification; scratch log: `.agents/scratch/expected-tests-verification.log`.
+
+`quest_test/testing_utils.py` still uses public `NoOpSerializer` and shared legacy `InMemoryBlobStorage` for manager/history factories pending manager refactoring. Ordinary focused workflow tests now use `ListHistory`, not raw lists.
+
+### Persistence refactor: current implementation and remaining work
+
+**Implemented — targeted History integration, not manager lifecycle redesign:**
+
+- `History` now has async `load`, atomic `apply(append=..., remove=...)`, and `clear`, plus a synchronous loaded `snapshot`. Snapshots and append results contain `HistoryRecord(key, value)` wrappers. Keys are opaque storage identities, distinct from logical task/step/resource IDs; core code retains them through replay and pruning rather than reconstructing keys or maintaining reverse lookup. `clear` remains in the interface; it is not required by execution, since `Ledger.clear` removes snapshot keys through `apply`.
+- Historian loads history before replay. Ledger, StepHandler, TaskManager and ResourceManager await recording before protected execution/visibility. Replay gates use record keys. Pruning inspects logical values and removes selected keys in one atomic batch. External invocation retains its Task/result behavior, with request recording preceding action-body execution. Merely receiving its Task is not a committed-request acknowledgment.
+- `ListHistory` provides ephemeral storage; tests have been migrated from raw lists. `FileSystemHistory` directly implements loaded JSON history on top of `ListHistory`, independent of deprecated blob classes. It stores one JSON document per history, offloads I/O, and shares a private atomic-write helper (temporary file, file fsync, replace, directory fsync) with the legacy filesystem adapter.
+- Optional `quest.extras.sql.SQLHistory(namespace, AsyncEngine)` uses **individual SQL rows**, not the earlier document-per-history prototype. Namespace/key identify records; explicit ordinals preserve order across pruning and reload. Appends insert only new rows; removals are chunked within one transaction, without rewriting survivors. Old document/incompatible schemas are rejected without migration. SQLAlchemy and drivers remain optional; SQLite is tested, PostgreSQL awaits a configured test database. The caller owns the engine; a convenience engine builder is provided.
+- Row storage was selected following prune-heavy SQLite experiments. This is not a PostgreSQL performance claim or a production throughput guarantee.
+- `BlobStorage`, `PersistentHistory`, `LocalFileSystemBlobStorage`, and `InMemoryBlobStorage` are annotated deprecated but remain functional for legacy manager integration. Remove them **after** the WorkflowManager refactor; do not expand that prototype API. New standalone history work should use the current History implementations.
+- SQL-specific schema/index-shape and survivor-rewrite tests were removed as overly implementation-focused. The retained SQLite-specific test uses real insert-failure injection to verify atomic mixed mutation, rollback, cache consistency, and successful retry/reload. Shared backend tests exercise observable History and Workflow behavior.
+
+**Intermittent SQL pending-action recovery — resolved:** the user confirmed the fix from another session. The investigation established that direct `Action.__aexit__` recorded resource withdrawal during suspension, racing a fresh history instance's replay and producing an ordinal collision. Action cleanup now skips history writes on Quest suspension, matching State/Resource behavior. This was not fixed by weakening uniqueness, retrying writes, or adding suspension-settling waits. Suspension must not append cleanup records. The other session reported **20/20** passes of the exact SQLite case and **5/5** focused suite repetitions without background uniqueness/task errors. Those focused counts predate removal of the implementation-focused tests. The latest full run above also passed pending-action recovery. Investigation evidence: `.agents/scratch/sql-row-history-investigation/report.md`; the intermittent issue is no longer an open blocker.
+
+**Still deferred / intended direction, not implemented:**
+
+- WorkflowManager still uses legacy blob registry/result persistence and separate history factories; MA13 remains open. Do not describe the History refactor as fixing durable manager registration or implementing new manager APIs.
+- Retain distinct manager-storage and History interfaces. Keep memory and filesystem options for both concerns; when SQL is used, the SQL implementations may share an application-provided AsyncEngine. Do not replace every backend with in-memory/file SQLite or force SQLAlchemy into core. Sharing an engine alone does not combine separate transactions.
+- The discussed manager lifecycle retains registered workflows (including completed/cancelled ones) until explicit removal. `join` is for registered workflows only and uses ordinary workflow replay; cancelling a join waiter must not cancel execution. Explicit durable `cancel` stops execution and awaits cleanup. Removal after execution ends deletes registration and history; archival is the application's responsibility, and IDs can be reused only after removal. These remain future changes, not current behavior.
+- The discussed root-step outcome retention/single-record compaction is **not implemented**. Current completion cleanup is preserved using atomic key removal, with late task markers still possible. Coordinate this future work with the separate [core refactor](core-refactor.md); do not assume earlier root-boundary proposals settle that broader design.
+- Framework/storage-failure suspension, uncertain commits/cache invalidation and cancellation during persistence remain deferred policy work. The intended direction is suspension of the affected workflow with a framework indication propagating to joiners, host-managed recovery, and no manager-wide outage broadcast; the current implementation is not claimed to provide this yet.
+- No hard performance target or application-level write batching: build then measure, with an aspirational thousands of concurrent workflows/hundreds of steps. Preserve commit-before-act. Manager namespace exclusivity remains the application's responsibility, not a distributed lease feature.
+
+Scratch impact/implementation reports are supporting evidence, not required session context; this section records the durable handoff.
 
 The sole remaining failure is independently reviewed and remains visible, without xfail or weakened expectations:
 
@@ -50,16 +79,17 @@ Workflow-result propagation, manager action routing, workflow result/failure pat
 
 **Serializer testing decision:** the clear serializer interfaces make targeted unit tests appropriate. Use public imports from `quest` and real serializer implementations; workflow/manager integration is not required for every case. Keep these tests independent of storage implementations. Unsupported-value/error contracts must be agreed rather than inferred from implementation.
 
-**Storage refactor consideration:** `InMemoryBlobStorage` already has direct storage tests and extensive same-process recovery coverage, but storage implementations are likely to change during the [persistence refactor](../backlog/revisit-persistence.md). Preserve contract-focused coverage and avoid expanding assertions around implementation details likely to be replaced. This does not weaken established recovery requirements or remove existing tests.
+**Storage refactor testing:** preserve legacy blob coverage until manager migration, but use current History backends for new ledger tests. Keep coverage contract-focused; do not assert particular SQL indexes, exact schema representations, statement shapes or physical survivor rewrites. Atomic mutation and cache consistency after failure remain important Quest correctness properties.
 
-The two warnings in the latest full run are `RuntimeWarning: coroutine 'WorkflowManager._store_result' was never awaited`, attributed to two integration tests. See [manager result-task lifecycle](../backlog/manager-result-task-lifecycle.md) for confirmed implementation concerns and the still-untraced warning sequence. The separately known `Future exception was never retrieved` diagnostic has [its own backlog item](../backlog/resource-stream-unobserved-exceptions.md); it was not reported in the latest full run and is not claimed resolved.
+Earlier runs emitted `RuntimeWarning: coroutine 'WorkflowManager._store_result' was never awaited`. Those warnings were not reported in the latest full run, but the [manager result-task lifecycle](../backlog/manager-result-task-lifecycle.md) concerns are not claimed resolved. The latest run did emit the separately known `Future exception was never retrieved` diagnostic; see [its backlog item](../backlog/resource-stream-unobserved-exceptions.md).
 
 ### Known implementation issues
 
-- **TK04 blockers resolved:** The user fixed `get_id` to recursively normalize tuples, resolving replay initialization's unhashable kwargs dictionary. The subsequent timeout was a test coordination error, not evidence of a replay-gating defect: distinct body-readiness events now establish both task starts before either live put; fresh events are used on replay. TK04 passes without weakening its ordering assertions.
+- **TK04 blockers resolved:** The earlier `get_id` normalization and test coordination issues were resolved without weakening ordering assertions. Replay now uses opaque HistoryRecord keys, not value-derived `get_id`. Distinct body-readiness events must still establish both task starts before either live put; fresh events are used on replay.
 - **Manager abrupt recovery:** MA13 remains the sole failing test; the discovery/registration persistence gap is tracked in [revisit-persistence](../backlog/revisit-persistence.md).
-- **Manager result-task lifecycle:** The latest run emits two unawaited `_store_result` coroutine warnings. Background outcome processing is not explicitly owned/joined at manager exit; the precise warning-triggering sequence remains to be traced. See [the backlog item](../backlog/manager-result-task-lifecycle.md).
-- **Unobserved resource-stream exception Future:** Expected workflow failures have emitted `Future exception was never retrieved` even though the test catches the workflow exception. Cause and desired behavior are recorded in [the backlog item](../backlog/resource-stream-unobserved-exceptions.md); unresolved, but not observed in the latest full run. Active-stream exception propagation is fixed and covered by passing tests.
+- **Manager result-task lifecycle:** Background outcome processing is not explicitly owned/joined at manager exit. Historical unawaited `_store_result` warnings were not reproduced in the latest full run; the lifecycle concern remains open. See [the backlog item](../backlog/manager-result-task-lifecycle.md).
+- **Unobserved resource-stream exception Future:** The latest run emitted `Future exception was never retrieved` for expected workflow failures/replay mismatches even though tests catch those exceptions. Cause and desired behavior remain recorded in [the backlog item](../backlog/resource-stream-unobserved-exceptions.md). Active-stream exception propagation has passing coverage.
+- **SQL pending-action recovery resolved:** Suspension-time `Action` cleanup no longer writes history; the cross-session fix and repeat-run evidence are summarized in the persistence-refactor status above.
 - **Resolved resource recovery and datetime warnings:** CX04 passes after the user's resource-handling fix. Manager startup now uses the existing UTC-aware `get_current_timestamp()` rather than deprecated `datetime.utcnow()`; the 22 datetime warnings from the earlier run are gone.
 - **Logging fixed:** `TaskFieldFilter` in `src/quest/logs.py` catches `RuntimeError` from `asyncio.current_task()` when there is no running loop and uses `'-'` for the task field.
 
@@ -79,18 +109,18 @@ This is a scenario inventory for a new suite in `quest_test/`, organized around 
 Basis: `.agents/remember/quest-design.md`, the current public exports, current `src/quest/` code to identify available operations, and consumer examples in `src/demos/`. Neither `quest_test/v3/` nor `src/v3/` was read. The plan began as an inventory; implementation progress is tracked above.
 
 - Exercise Quest through imports from `quest` only. Do not import internal historians, ledgers, serializers, resource managers, or replay machinery.
-- Use real async execution and replay; use `InMemoryBlobStorage` by default for same-process reconstruction, sharing the same storage instance across attempts. Use `LocalFileSystemBlobStorage` when a test specifically needs interprocess persistence or intentionally covers that storage backend. Do not mock the machinery whose behavior is under test.
+- Use real async execution and replay. Use `ListHistory` for focused ephemeral replay; retain that history across workflow attempts. For actual persistence/reload coverage, use fresh `FileSystemHistory` or SQLHistory instances with the same namespace and backing store. Legacy manager tests may retain shared `InMemoryBlobStorage`/PersistentHistory until manager migration. Do not mock the machinery whose behavior is under test.
 - Every test must include a scenario comment and concise play-by-play comments, following `quest_test/test_step.py` as the style reference. Explain the meaningful execution phases and ordering, test-host coordination/observation, interruption and reconstruction/replay where relevant, and what the final assertions demonstrate. Retain scenario comments; do not narrate obvious Python or duplicate the test's code.
 - Assert observable outcomes: results, exceptions, snapshots, available actions, routing, persisted recovery, and actual side-effect counts. Avoid assertions about private fields, internal record encodings, hash names, or incidental scheduling.
 - Use `asyncio.Event` or queues as test-host coordination barriers, not arbitrary sleeps. Put bounded timeouts around waits so regressions fail rather than hang. Workflow operations that need durable ordering must use Quest-managed primitives.
 - Test deterministic reconstruction by rebuilding ordinary local variables, not by expecting Python instruction-pointer restoration.
-- For same-process replay, create fresh `Workflow` and `PersistentHistory` objects while retaining the same `InMemoryBlobStorage` object and namespace; fresh in-memory storage cannot rehydrate prior history. Use fresh host gates/events and execution-owned resources per attempt. For cross-process recovery, use `LocalFileSystemBlobStorage` and temporary directories. A real append-only file can serve as an external side-effect witness across processes; it is test instrumentation, not a replacement for Quest persistence.
+- For ephemeral replay, create fresh Workflow objects against the retained ListHistory. For backend reload tests, create fresh history objects sharing the namespace and backing file/database; fresh empty memory histories cannot rehydrate prior progress. Use fresh host gates/events and execution-owned resources per attempt. For cross-process recovery, use FileSystemHistory or file-backed SQLHistory and temporary paths; legacy manager scenarios still use LocalFileSystemBlobStorage until migrated. A real append-only file can serve as an external side-effect witness across processes; it is instrumentation, not a replacement for Quest persistence.
 - Cover normal and caught-exception cleanup, suspension, and restart where relevant. Do not assume suspension is permanent cancellation.
 - Requirements from the design document are intended assertions even if the implementation currently fails them. Unsettled behavior is collected under **Contract questions**, not silently adopted from the implementation.
 
 Scenario IDs below are stable references; one scenario may require several parameterized cases. Suggested files are organizational guidance, not a requirement to create one file per export.
 
-Review pass: each of the 16 test-domain sections received an independent delegate review, reconciled against the design and practical coverage needs. **Covered by** entries retain IDs for traceability but do not request separate tests; **optional** entries are extensions, and **contract-gated** entries await an author decision. Unmarked scenarios are baseline coverage. Reuse tests across related IDs rather than repeating setup or creating a test for every bullet. Default same-process replay to shared `InMemoryBlobStorage`; reserve `LocalFileSystemBlobStorage` for interprocess recovery and intentional storage-backend coverage. List-backed histories remain appropriate for focused replay when persistence itself is not under test.
+Review pass: each of the 16 test-domain sections received an independent delegate review, reconciled against the design and practical coverage needs. **Covered by** entries retain IDs for traceability but do not request separate tests; **optional** entries are extensions, and **contract-gated** entries await an author decision. Unmarked scenarios are baseline coverage. Reuse tests across related IDs rather than repeating setup or creating a test for every bullet. Default focused replay to explicit ListHistory, not raw lists. Use real filesystem/SQL backends for persistence, reload and interprocess claims. Deprecated blob factories remain only where existing manager or legacy coverage requires them.
 
 ## 1. `step` — `quest_test/test_step.py`
 
@@ -258,7 +288,7 @@ Authentication and entitlement to present an identity belong to the hosting appl
 - **BS04 — Deletion:** Delete an existing blob, verify absence, and recreate it successfully.
 - **BS05 — Reopening:** Fresh storage instances read the same values. Existing disk-backed manager/process tests supply cross-process coverage; a storage-only subprocess test is optional, not another baseline harness.
 - **BS06 — Value independence:** With one nested mutable value, mutate the original input and a decoded read result, then verify a later read still returns the stored value.
-- **BS07 — Real integration (suite-level rule):** Tests that intentionally cover filesystem-backed recovery use this real storage, not an in-memory substitute. Same-process replay defaults to shared `InMemoryBlobStorage`; neither memory nor list-backed tests prove JSON/disk/crash behavior.
+- **BS07 — Real integration (suite-level rule):** Tests that intentionally cover filesystem-backed recovery use real filesystem storage, not an in-memory substitute. New History tests use FileSystemHistory; legacy manager cases retain this deprecated blob adapter until migration. ListHistory and other memory-only replay tests do not prove JSON/disk/crash behavior.
 
 ## 16. Cross-feature scenarios — `quest_test/test_integration.py` and `quest_test/test_process_recovery.py`
 
@@ -345,8 +375,8 @@ Use function scope by default so tests do not share mutable history, gates, or r
 | Fixture | Responsibility |
 | --- | --- |
 | `tmp_path` | Use pytest's existing temporary-directory fixture; no custom replacement needed |
-| `history` | A fresh plain list reused across successive workflow instances within one test |
-| `storage` | `InMemoryBlobStorage` by default; use `LocalFileSystemBlobStorage` rooted under `tmp_path` for interprocess persistence or intentional filesystem-backend coverage |
+| `history` | An explicit ListHistory reused across successive workflow instances for focused ephemeral replay; fresh backend history objects for reload coverage |
+| `storage` | FileSystemHistory or SQLHistory for new persistence coverage; legacy manager helpers still use shared InMemoryBlobStorage, or LocalFileSystemBlobStorage for process cases, until migration |
 | `history_factory` | Open fresh `PersistentHistory` instances for explicit namespaces; reopening a namespace preserves its persisted history |
 | `gate_factory` | Create independent gates for named phases or tasks, with fresh gates per execution attempt |
 | `effect_log` | Record real body-execution attempts; use a list in-process and a file-backed witness across processes |
@@ -354,7 +384,7 @@ Use function scope by default so tests do not share mutable history, gates, or r
 | `manager_factory` | Construct managers with explicit workflow registrations, namespaces, retention policy, and serializer setup |
 | `process_runner` | Own subprocesses, checkpoint IPC, output capture, bounded waits, and cleanup |
 
-Do not begin with an automatically entered, shared `Workflow` fixture: recovery scenarios need distinct instances, and their lifetimes are part of the demonstration. For same-process recovery, share one `InMemoryBlobStorage` instance across fresh histories; constructing a new memory store loses the prior history. A list-backed history and in-memory replay prove neither JSON serialization nor filesystem durability. Use filesystem storage only for interprocess recovery or intentional backend coverage, and never treat a fresh empty memory store as recovery.
+Do not begin with an automatically entered, shared Workflow fixture: recovery scenarios need distinct instances, and their lifetimes are part of the demonstration. Retain ListHistory for ephemeral replay; use fresh FileSystemHistory/SQLHistory instances against the same namespace and backing store for actual reload. Legacy manager recovery retains its shared blob store until migration. Memory-only replay proves neither JSON serialization nor disk durability; never treat a fresh empty history/store as recovery.
 
 Manager helpers use the public `NoOpSerializer` unless a scenario specifically tests another public serializer. Do not import internal serializer implementations. Test-owned logs, gates, factories, and subprocess communication are instrumentation, not mocks of Quest's execution machinery.
 
@@ -402,7 +432,7 @@ These do not block the rest of the inventory. Discuss one at a time with the aut
 
 ## Suggested implementation order
 
-1. Basic workflow lifecycle, steps, real filesystem storage/history, and a clean restart; establish checkpoint gates and effect witnesses without mandatory suspension-settling waits. Step tests now supply list-backed replay coverage; real persistence coverage remains planned.
+1. Basic workflow lifecycle, steps, real filesystem storage/history, and a clean restart; establish checkpoint gates and effect witnesses without mandatory suspension-settling waits. Step tests supply explicit ListHistory replay coverage; real filesystem/SQL persistence and reload coverage is now implemented.
 2. State/action surface, identities, streams, queues, and resource lifecycle; establish snapshot-predicate waiting.
 3. Managed concurrency, nested replay, and exceptional outcomes.
 4. Manager retention, aliases, grouped/dynamic contexts, and time-compatible changes.

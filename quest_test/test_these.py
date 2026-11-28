@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from quest import Queue, Resource, State, Workflow, action, these
+from quest import ListHistory, Queue, Resource, State, Workflow, action, these
 from testing_utils import snapshot_matching, wait_for
 
 
@@ -254,7 +254,7 @@ async def test_these_generated_group_with_dynamic_addition_replays_active_surfac
     # TH07: deterministic ordinary code rebuilds a generated group and adds a
     # member on each attempt. After suspension, fresh resources and host gates
     # follow the same path; the replayed group exposes its full current surface.
-    history = []
+    history = ListHistory()
     reached = asyncio.Event()
     release = asyncio.Event()
 

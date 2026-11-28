@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from quest import State, Workflow
+from quest import ListHistory, State, Workflow
 from testing_utils import next_snapshot, snapshot_matching, wait_for
 
 
@@ -207,7 +207,7 @@ async def _snapshot_empty(stream):
 async def test_state_is_reconstructed_from_recorded_reads_and_writes():
     # Scenario SA05: workflow code recreates its State object and replays its
     # recorded initialization/read/write operations after suspension.
-    history = []
+    history = ListHistory()
     runs = []
     checkpoint = asyncio.Event()
     release = asyncio.Event()

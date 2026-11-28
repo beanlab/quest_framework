@@ -2,7 +2,7 @@ from copy import deepcopy
 from typing import Any, TypedDict
 
 from .suspension import is_suspension
-from .history import History
+from .history import History, HistoryRecord
 from .utils import get_current_timestamp
 
 
@@ -15,10 +15,6 @@ class LedgerEntry(TypedDict):
 
 
 class Ledger:
-    # TODO - whether here or a layer down (probably down?) we need to buffer in memory and write intermittently
-    # in order to maintain performance in the code execution
-    # This affects adding
-
     def __init__(self, history: History[LedgerEntry]):
         self._history = history
         self._gates = {}
@@ -40,24 +36,27 @@ class Ledger:
         # 2) after the workflow finished with an Exception of any kind
         # 3) EXCEPT a suspending cancellation
 
+        # TODO - perhaps we can run the full workflow in a single step, so that the cleanup happens naturally
+        # as part of the step pruning.
+
         if exc_type is None or not is_suspension(exc_val):
             await self.clear()
             
-    def add_record(self, task_id, entry_type: str, entry_id: str, data):
-        self._history.append(LedgerEntry(
+    async def add_record(self, task_id, entry_type: str, entry_id: str, data):
+        await self._history.apply(append=(LedgerEntry(
             entry_type=entry_type,
             timestamp=get_current_timestamp().isoformat(),
             task_id=task_id,
             entry_id=entry_id,
             data=data
-        ))
+        ),))
 
-    async def get_records(self) -> list[LedgerEntry]:
-        return deepcopy(self._history)
+    async def get_records(self) -> tuple[HistoryRecord[LedgerEntry], ...]:
+        return deepcopy(self._history.snapshot())
 
-    async def remove_records(self, records_to_remove: list[LedgerEntry]):
-        for record in records_to_remove:
-            self._history.remove(record)
+    async def remove_records(self, records_to_remove):
+        await self._history.apply(remove=tuple(record.key for record in records_to_remove))
 
     async def clear(self):
-        self._history.clear()
+        # Preserve existing completion cleanup, without using explicit disposal.
+        await self._history.apply(remove=tuple(record.key for record in self._history.snapshot()))

@@ -1,77 +1,153 @@
-# Enable event histories to be persistent
+"""Backend-neutral history implementations and legacy manager blob storage."""
+import asyncio
 import copy
 import json
-from hashlib import md5
+import os
+import tempfile
 from pathlib import Path
 from typing import Protocol, Union
+from uuid import uuid4
 
-from .core.history import History
-from .core.ledger import LedgerEntry
+from .core.history import History, HistoryRecord
 
-Blob = Union[dict, list, str, int, bool, float]
+
+class ListHistory[T](History[T]):
+    """An ordered, keyed in-memory history. Construction performs no I/O."""
+
+    def __init__(self):
+        self._records: tuple[HistoryRecord[T], ...] = ()
+        self._lock = asyncio.Lock()
+
+    async def load(self) -> None:
+        pass
+
+    def snapshot(self) -> tuple[HistoryRecord[T], ...]:
+        return copy.deepcopy(self._records)
+
+    async def _commit(self, records: tuple[HistoryRecord[T], ...]) -> None:
+        pass
+
+    async def apply(self, *, append=(), remove=()) -> tuple[HistoryRecord[T], ...]:
+        async with self._lock:
+            removed = set(remove)
+            added = tuple(HistoryRecord(uuid4().hex, copy.deepcopy(value)) for value in append)
+            records = tuple(record for record in self._records if record.key not in removed) + added
+            await self._commit(records)
+            self._records = records
+            return copy.deepcopy(added)
+
+    async def clear(self) -> None:
+        async with self._lock:
+            await self._commit(())
+            self._records = ()
+
+
+# TODO: Define framework handling of persistence failures and uncertain commits,
+# including cancellation during offloaded writes. Callers must stop and reload;
+# error classification, suspension and recovery policy need further design.
+
+
+Blob = Union[dict, list, str, int, bool, float, None]
 
 
 class BlobStorage(Protocol):
+    """Deprecated; removed after the WorkflowManager refactor. Use History instead."""
+
     def write_blob(self, key: str, blob: Blob): ...
-
     def read_blob(self, key: str) -> Blob: ...
-
     def has_blob(self, key: str) -> bool: ...
-
     def delete_blob(self, key: str): ...
 
 
-class PersistentHistory(History):
+class PersistentHistory[T](ListHistory[T]):
+    """Deprecated; removed after the WorkflowManager refactor.
+
+    Use ListHistory, FileSystemHistory, or quest.extras.sql.SQLHistory instead.
+    Stores one keyed JSON-compatible document in a BlobStorage.
+    Atomicity depends on the storage's single-blob replacement guarantee. The
+    filesystem implementation below provides it. Existing manager factories can
+    continue sharing their blob storage without changing manager lifecycle.
+    """
+
     def __init__(self, namespace: str, storage: BlobStorage):
+        super().__init__()
         self._namespace = namespace
         self._storage = storage
-        self._items = []
-        self._keys: list[str] = []
 
-        if storage.has_blob(namespace):
-            self._keys = storage.read_blob(namespace)
-            for key in self._keys:
-                self._items.append(storage.read_blob(key))
+    async def load(self) -> None:
+        def read_records():
+            if not self._storage.has_blob(self._namespace):
+                return ()
+            document = self._storage.read_blob(self._namespace)
+            return tuple(HistoryRecord(item['key'], item['value']) for item in document)
 
-    def _get_key(self, item: LedgerEntry) -> str:
-        return self._namespace + '.' + md5((item['timestamp'] + item['entry_id'] + item['entry_type']).encode()).hexdigest()
+        async with self._lock:
+            self._records = await asyncio.to_thread(read_records)
 
-    def append(self, item: LedgerEntry):
-        self._items.append(item)
-        self._keys.append(key := self._get_key(item))
-        self._storage.write_blob(key, item)
-        self._storage.write_blob(self._namespace, self._keys)
+    async def _commit(self, records):
+        document = [{'key': record.key, 'value': record.value} for record in records]
+        await asyncio.to_thread(self._storage.write_blob, self._namespace, document)
 
-    def remove(self, item: LedgerEntry):
-        self._items.remove(item)
-        self._keys.remove(key := self._get_key(item))
-        self._storage.delete_blob(key)
-        self._storage.write_blob(self._namespace, self._keys)
 
-    def clear(self):
-        for key in self._keys:
-            self._storage.delete_blob(key)
-        self._items.clear()
-        self._keys.clear()
-        self._storage.delete_blob(self._namespace)
+def _write_atomic_json(destination: Path, document: object) -> None:
+    """Replace a JSON file durably, cleaning up any unfinished temporary file."""
+    root = destination.parent
+    root.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=root, prefix='.quest-')
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(document, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+        directory = os.open(root, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
-    def __iter__(self):
-        return iter(self._items)
 
-    def __reversed__(self):
-        return reversed(self._items)
+class FileSystemHistory[T](ListHistory[T]):
+    """Cached JSON history; one atomically replaced file per namespace.
+
+    Construction performs no I/O. Load and commits offload filesystem I/O.
+    """
+
+    def __init__(self, namespace: str, root_folder: Path):
+        super().__init__()
+        # Treat namespaces as opaque, not paths; retain the legacy file format.
+        self._file = Path(root_folder) / (namespace.encode('utf-8').hex() + '.json')
+
+    async def load(self) -> None:
+        def read_records():
+            if not self._file.exists():
+                return ()
+            document = json.loads(self._file.read_text())
+            return tuple(HistoryRecord(item['key'], item['value']) for item in document)
+
+        async with self._lock:
+            self._records = await asyncio.to_thread(read_records)
+
+    async def _commit(self, records):
+        document = [{'key': record.key, 'value': record.value} for record in records]
+        await asyncio.to_thread(_write_atomic_json, self._file, document)
 
 
 class LocalFileSystemBlobStorage(BlobStorage):
+    """Deprecated; removed after the WorkflowManager refactor. Use FileSystemHistory."""
+
     def __init__(self, root_folder: Path):
-        root_folder.mkdir(parents=True, exist_ok=True)
-        self._root = root_folder
+        self._root = Path(root_folder)
 
     def _get_file(self, key: str) -> Path:
-        return self._root / (key + '.json')
+        # Treat namespaces as opaque, not paths.
+        return self._root / (key.encode('utf-8').hex() + '.json')
 
     def write_blob(self, key: str, blob: Blob):
-        self._get_file(key).write_text(json.dumps(blob))
+        _write_atomic_json(self._get_file(key), blob)
 
     def read_blob(self, key: str) -> Blob:
         return json.loads(self._get_file(key).read_text())
@@ -84,6 +160,8 @@ class LocalFileSystemBlobStorage(BlobStorage):
 
 
 class InMemoryBlobStorage(BlobStorage):
+    """Deprecated; removed after the WorkflowManager refactor. Use ListHistory."""
+
     def __init__(self):
         self._data = {}
 

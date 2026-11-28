@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from quest import Queue, Workflow, get_current_timestamp, step, task, when
+from quest import ListHistory, Queue, Workflow, get_current_timestamp, step, task, when
 from testing_utils import Gate, wait_for_gate
 
 
@@ -43,7 +43,7 @@ async def test_replay_event_time_and_transition_to_current_time():
     # Scenario TI03/TI04: replay a step, task, and resource-event phase whose
     # live-time witnesses are distinct, then observe current time after the
     # final historical event. Phase bounds avoid assuming an exact event edge.
-    history = []
+    history = ListHistory()
     gates = {"initial": Gate()}
     live_bounds = {}
     replay_times = {}
@@ -128,7 +128,7 @@ async def test_compatible_release_keeps_old_history_paths_and_uses_new_path_live
     # Scenario TI05: a release preserves the path selected for history at two
     # different checkpoints, while work after the witnessed release uses the
     # new path. A third, fresh workflow starts after that release as well.
-    histories = {"A": [], "AB": []}
+    histories = {"A": ListHistory(), "AB": ListHistory()}
     checkpoints = {"A": {"after_a": Gate(), "after_b": Gate()},
                    "AB": {"after_a": Gate(), "after_b": Gate()}}
     live_times = {}
@@ -203,7 +203,7 @@ async def test_incompatible_time_selected_history_path_is_rejected():
     # recording and an incompatible path on replay, using a witnessed release.
     release = get_current_timestamp()
     await later_than(release)
-    history = []
+    history = ListHistory()
     gate = Gate()
     replaying = False
     selected_paths = []

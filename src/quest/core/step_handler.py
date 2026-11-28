@@ -36,7 +36,7 @@ class StepHandler:
         if (next_record := await self._replay_stream.get_next_record(task_id)) is None:
             # The replay has finished and we are now running live code
             quest_logger.debug(f'Starting step {func_name} with {args} and {kwargs}')
-            self._ledger.add_record(
+            await self._ledger.add_record(
                 task_id=task_id,
                 entry_type='start',
                 entry_id=step_id,
@@ -103,7 +103,7 @@ class StepHandler:
 
             serialized_result = await self._serializer.serialize(result)
 
-            self._ledger.add_record(
+            await self._ledger.add_record(
                 task_id=task_id,
                 entry_type='end',
                 entry_id=step_id,
@@ -118,7 +118,7 @@ class StepHandler:
             else:
                 quest_logger.debug(f'{step_id} canceled')
                 serialized_exception = serialize_exception(cancel)
-                self._ledger.add_record(
+                await self._ledger.add_record(
                     task_id=task_id,
                     entry_type='end',
                     entry_id=step_id,
@@ -127,10 +127,12 @@ class StepHandler:
                 raise
 
         except BaseException as ex:
+            # TODO: distinguish persistence failures from business exceptions;
+            # framework suspension/reload policy is intentionally not defined yet.
             serialized_exception = serialize_exception(ex)
             quest_logger.debug(f'Exception in {step_id}: {serialized_exception}')
 
-            self._ledger.add_record(
+            await self._ledger.add_record(
                 task_id=task_id,
                 entry_type='end',
                 entry_id=step_id,
@@ -187,22 +189,23 @@ async def _prune(step_id: str, ledger: Ledger):
     to_delete = []
 
     # Last record should be a step with the given step ID
-    record = next(items)
+    record = next(items).value
     assert record['entry_type'] == 'end', f'{record["entry_type"]} != end'
     assert record['entry_id'] == step_id, f'{record["entry_id"]} != {step_id}'
 
     end_of_life_resources = set()
     try:
-        while record := next(items):
+        while stored := next(items):
+            record = stored.value
             if record['entry_id'].startswith(step_id):
                 # Found a sub-record of the step, we can delete it
                 # But if it is a resource scoped to this step, keep track of it first
                 if record['entry_type'] == 'delete_resource':
                     end_of_life_resources.add(record['entry_id'])
-                to_delete.append(record)
+                to_delete.append(stored)
 
             if record['entry_type'] == 'external' and record['entry_id'] in end_of_life_resources:
-                to_delete.append(record)
+                to_delete.append(stored)
 
             if record['entry_id'] == step_id:
                 # Found the beginning of the step, we can stop searching

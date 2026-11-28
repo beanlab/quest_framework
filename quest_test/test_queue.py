@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from quest import Queue, Workflow, task
+from quest import ListHistory, Queue, Workflow, task
 from testing_utils import Gate, snapshot_matching, wait_for, wait_for_gate
 
 
@@ -77,7 +77,7 @@ async def test_queue_replay_does_not_redeliver_consumed_backlog_items():
     # Scenario QU04: reconstruct a queue after consuming only its head. Replay
     # rebuilds the pending backlog, skips the already-recorded consumption, and
     # leaves the remaining items available in their original order.
-    history = []
+    history = ListHistory()
     checkpoint = Gate()
     observed = []
     first_item = "already-consumed"
@@ -114,7 +114,7 @@ async def test_managed_queue_producers_and_consumer_replay_coordinated_delivery(
     # Scenario QU05: two managed producers submit distinct values to one managed
     # consumer. Both producer bodies are ready before either put is recorded;
     # replay repeats that explicit ordering and delivers each item once per run.
-    history = []
+    history = ListHistory()
     delivered = []
     checkpoint = Gate()
 

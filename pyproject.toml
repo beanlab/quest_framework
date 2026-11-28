@@ -7,6 +7,9 @@ packages = [{ include = "quest", from = "src" }]
 
 [tool.poetry.dependencies]
 python = "^3.12"
+sqlalchemy = { version = "^2.0.36", extras = ["asyncio"], optional = true }
+aiosqlite = { version = "^0.20", optional = true }
+asyncpg = { version = "^0.30", optional = true }
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^7.4.0"
@@ -14,12 +17,13 @@ pytest-asyncio = "^0.21.0"
 myteam = "^0.3.21"
 rosters = { path = "../rosters", develop = true }
 
-sqlalchemy = { version = "^2.0.36", optional = true }
 boto3 = { version = "^1.35.60", optional = true }
 websockets = {version = "^14.2", optional = true }
 
 [tool.poetry.extras]
 sql = ["sqlalchemy"]
+sqlite = ["sqlalchemy", "aiosqlite"]
+postgres = ["sqlalchemy", "asyncpg"]
 aws = ["boto3"]
 server = ["websockets"]
 

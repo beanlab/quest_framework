@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from quest import Action, InMemoryBlobStorage, PersistentHistory, State, Workflow, step
+from quest import ListHistory, Action, InMemoryBlobStorage, PersistentHistory, State, Workflow, step
 from testing_utils import (
     next_snapshot as _next_snapshot,
     snapshot_matching as _snapshot_matching,
@@ -361,7 +361,7 @@ async def test_yielding_action_bodies_coordinate_concurrently():
 async def test_external_action_invocation_waits_for_replay_to_finish():
     # Scenario AC09: replay has rebuilt the action registration but is paused
     # before completion. A known route cannot run until reconstruction is released.
-    history = []
+    history = ListHistory()
     registered = asyncio.Event()
     before_recorded_state = asyncio.Event()
     after_recorded_state = asyncio.Event()

@@ -198,7 +198,7 @@ class ResourceManager:
 
     async def _with_single_record(self, record_type, task_id, identity, name, value):
         if (next_record := await self._replay_stream.get_next_record(task_id)) is None:
-            self._ledger.add_record(
+            await self._ledger.add_record(
                 task_id,
                 record_type,
                 _create_resource_id(name, identity),

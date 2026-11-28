@@ -66,7 +66,8 @@ class Action:
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        await self._historian.remove_action(self._identity, self._name)
+        if not is_suspension(exc_val):
+            await self._historian.remove_action(self._identity, self._name)
 
 
 _quest_action_name = '__quest_action_name__'

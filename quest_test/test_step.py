@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from quest import Workflow, step
+from quest import ListHistory, Workflow, step
 from testing_utils import Gate, wait_for_gate
 
 
@@ -74,7 +74,7 @@ async def test_completed_nested_step_is_not_repeated_after_suspension():
     # contains a completed child; reopening the same history skips both bodies.
     # Keep the recorded history across runs. Track body executions separately
     # from the values observed by ordinary workflow code.
-    history = []
+    history = ListHistory()
     effects = []
     gate = Gate()
 
@@ -126,7 +126,7 @@ async def test_completed_nested_step_is_not_repeated_after_suspension():
 async def test_incomplete_step_starts_again_from_its_body():
     # Scenario ST03: interruption at an await inside a step leaves it incomplete,
     # so replay begins the step body again and completes the new attempt.
-    history = []
+    history = ListHistory()
     attempts = []
     gate = Gate()
 
@@ -166,7 +166,7 @@ async def test_incomplete_step_starts_again_from_its_body():
 async def test_incomplete_outer_step_replays_only_incomplete_child():
     # Scenario ST04: the outer step is unfinished, while one child is complete
     # and the next is interrupted; replay skips the first child and retries the second.
-    history = []
+    history = ListHistory()
     effects = []
     gate = Gate()
 
@@ -220,7 +220,7 @@ async def test_incomplete_outer_step_replays_only_incomplete_child():
 async def test_caught_step_exception_is_replayed_without_rerunning_body():
     # Scenario ST06: a recorded, reconstructable step exception is caught on
     # replay with the same type/arguments and workflow handling path.
-    history = []
+    history = ListHistory()
     attempts = []
     handled = []
     gate = Gate()
@@ -268,7 +268,7 @@ async def test_caught_step_exception_is_replayed_without_rerunning_body():
 async def test_repeated_calls_to_same_step_replay_in_sequence():
     # Scenario ST07: repeated calls to the same decorated function in a loop
     # retain distinct results and replay the completed prefix in order.
-    history = []
+    history = ListHistory()
     effects = []
     gate = Gate()
 
@@ -312,7 +312,7 @@ async def test_repeated_calls_to_same_step_replay_in_sequence():
 async def test_replay_rejects_changed_step_sequence():
     # Scenario ST09: changing a recorded step sequence is rejected instead of
     # associating the old result with a different call.
-    history = []
+    history = ListHistory()
 
     @step
     async def first():

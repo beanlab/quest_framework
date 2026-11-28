@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from quest import Action, InMemoryBlobStorage, PersistentHistory, State, Workflow, step
+from quest import ListHistory, Action, InMemoryBlobStorage, PersistentHistory, State, Workflow, step
 from testing_utils import Gate, next_snapshot, snapshot_matching, wait_for, wait_for_gate
 
 
@@ -271,7 +271,7 @@ async def test_active_stream_completion_and_unhandled_failure_are_terminal():
 async def test_replay_stream_first_view_is_current_not_historical():
     # Scenario WF10: the first stream view after reopen is the current empty view;
     # a previously published scene is replayed and withdrawn without publication.
-    history = []
+    history = ListHistory()
     stage = {"historical": Gate(), "live": Gate()}
     current_ready = asyncio.Event()
 
@@ -306,7 +306,7 @@ async def test_concurrent_bare_workflows_are_isolated():
     # surfaces, and action outcomes despite using the same resource name.
     ready = {name: asyncio.Event() for name in ("left", "right")}
     finish = {name: asyncio.Event() for name in ("left", "right")}
-    histories = {name: [] for name in ("left", "right")}
+    histories = {name: ListHistory() for name in ("left", "right")}
 
     async def make_workflow(name):
         async def identify():

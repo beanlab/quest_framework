@@ -4,17 +4,18 @@ import traceback
 from typing import Callable, AsyncGenerator
 
 from .ledger import LedgerEntry
-from .utils import get_id, get_current_timestamp
+from .history import HistoryRecord
+from .utils import get_current_timestamp
 from ..logs import quest_logger
 
 
 class NextRecord:
-    def __init__(self, current_record: LedgerEntry, on_close: Callable):
+    def __init__(self, current_record: HistoryRecord[LedgerEntry], on_close: Callable):
         self.current_record = current_record
         self.on_close = on_close
 
     def __enter__(self) -> LedgerEntry:
-        return self.current_record
+        return self.current_record.value
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.on_close(self.current_record, exc_type, exc_val, exc_tb)
@@ -23,7 +24,7 @@ class NextRecord:
 class ReplayStream:
     """A ReplayStream should be constructed anew for each replay"""
 
-    def __init__(self, history: list[LedgerEntry]):
+    def __init__(self, history: list[HistoryRecord[LedgerEntry]]):
         self._history = history
 
         # Each task needs to replay its separate event records,
@@ -43,7 +44,7 @@ class ReplayStream:
         # If something goes wrong while processing a record,
         #  the error is put here, leading to the replay failing
         self._record_gates: dict[str, asyncio.Future] = {
-            get_id(record): asyncio.Future()
+            record.key: asyncio.Future()
             for record in self._history
         }
 
@@ -75,7 +76,7 @@ class ReplayStream:
             # TODO - first asend must be None
             current_record = await self._replay_records[task_id].asend(None)
             self._current_record_timestamp[task_id] = datetime.datetime.fromisoformat(
-                current_record.current_record['timestamp']
+                current_record.current_record.value['timestamp']
             )
             return current_record
 
@@ -92,8 +93,8 @@ class ReplayStream:
             # If the record belongs to another task, we need to wait
             #  for that other task to finish with the record
             #  before we move on
-            if record['task_id'] != task_id:
-                if (gate := self._record_gates[get_id(record)]).done():
+            if record.value['task_id'] != task_id:
+                if (gate := self._record_gates[record.key]).done():
                     if gate.exception() is not None:
                         quest_logger.debug(f'Found {record} erred: {gate.exception()}')
                     else:
@@ -116,7 +117,7 @@ class ReplayStream:
                     # we simply want to indicate the gate is finished
                     # The relevant error will be raised in handle_step
                     quest_logger.debug(f'Completing task {r}')
-                    self._record_gates[get_id(r)].set_result(None)
+                    self._record_gates[r.key].set_result(None)
 
                 # noinspection PyUnboundLocalVariable
                 quest_logger.debug(f'Replaying {record}')
