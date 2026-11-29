@@ -262,6 +262,166 @@ async def test_nested_managed_task_tree_and_repeated_function_calls_replay():
 
 
 @pytest.mark.asyncio
+async def test_pruning_preserves_completed_sibling_task_work_interleaved_in_step():
+    # Scenario TK09: task B completes recorded work between task A's step
+    # boundaries; reopening must retain both task outcomes without repeating bodies.
+    history = ListHistory()
+    effects = []
+    a_started = asyncio.Event()
+    allow_a_finish = asyncio.Event()
+    checkpoint = Gate()
+    a_results, b_results = [], []
+
+    @step
+    async def a_step():
+        effects.append("A step")
+        a_started.set()
+        await allow_a_finish.wait()
+        return "A outcome"
+
+    @step
+    async def b_step():
+        effects.append("B step")
+        return "B outcome"
+
+    @task
+    async def task_a():
+        return await a_step()
+
+    @task
+    async def task_b():
+        return await b_step()
+
+    async def workflow():
+        a = task_a()
+        # On the initial run A blocks inside its step. On replay its completed
+        # task can finish without re-entering the body, so either signal suffices.
+        started = asyncio.create_task(a_started.wait())
+        await asyncio.wait({started, a}, return_when=asyncio.FIRST_COMPLETED)
+        started.cancel()
+        await asyncio.gather(started, return_exceptions=True)
+        b = task_b()
+        b_results.append(await b)
+        allow_a_finish.set()
+        a_results.append(await a)
+        await checkpoint.wait()
+
+    # B's completed step/task is durably recorded before A is allowed to end
+    # its enclosing step; exiting at the later checkpoint suspends the workflow.
+    async with Workflow("task-tk09", workflow, storage=history):
+        await wait_for(checkpoint.reached)
+    assert effects == ["A step", "B step"]
+    assert a_results == ["A outcome"]
+    assert b_results == ["B outcome"]
+
+    # Preserve the entry signal so replay can schedule B while A is waiting for
+    # its interleaved history records to be consumed.
+    checkpoint = Gate()
+    async with Workflow("task-tk09", workflow, storage=history) as resumed:
+        await wait_for(checkpoint.reached)
+        checkpoint.release.set()
+        await asyncio.wait_for(resumed, timeout=3)
+
+    # Startup pruning preserved B's interleaved completed task, while both
+    # completed step bodies were skipped and their public results replayed.
+    assert effects == ["A step", "B step"]
+    assert a_results == ["A outcome", "A outcome"]
+    assert b_results == ["B outcome", "B outcome"]
+
+
+@pytest.mark.asyncio
+async def test_pruning_preserves_incomplete_sibling_task_and_nested_completed_effect():
+    # Scenario TK10: task B records a completed nested effect and then remains
+    # incomplete inside A's step interval; reopen skips A, replays the nested
+    # effect, and retries only B's incomplete step.
+    history = ListHistory()
+    effects = []
+    a_started = asyncio.Event()
+    allow_a_finish = asyncio.Event()
+    b_incomplete = Gate()
+    b_retry = Gate()
+    checkpoint = Gate()
+    a_results, b_results = [], []
+    a_result_received = asyncio.Event()
+
+    @step
+    async def a_step():
+        effects.append("A step")
+        a_started.set()
+        await allow_a_finish.wait()
+        return "A outcome"
+
+    @step
+    async def b_completed_step():
+        effects.append("B completed step")
+        return "nested outcome"
+
+    @step
+    async def b_incomplete_step():
+        effects.append("B incomplete step")
+        await b_incomplete.wait()
+        return "B outcome"
+
+    @task
+    async def task_a():
+        return await a_step()
+
+    @task
+    async def task_b():
+        nested = await b_completed_step()
+        assert nested == "nested outcome"
+        return await b_incomplete_step()
+
+    async def workflow():
+        a = task_a()
+        # Await A's entry before creating B. A may instead complete immediately
+        # from its recorded outcome on a later open, which is the replay case.
+        started = asyncio.create_task(a_started.wait())
+        await asyncio.wait({started, a}, return_when=asyncio.FIRST_COMPLETED)
+        started.cancel()
+        await asyncio.gather(started, return_exceptions=True)
+        b = task_b()
+        if not a.done():
+            await wait_for(b_incomplete.reached)
+            allow_a_finish.set()
+        a_results.append(await a)
+        a_result_received.set()
+        await checkpoint.wait()
+        b_results.append(await b)
+
+    # B has recorded its nested step and entered an incomplete step before A is
+    # released. A completes before context exit, leaving the workflow suspended.
+    async with Workflow("task-tk10", workflow, storage=history):
+        await wait_for(b_incomplete.reached)
+        allow_a_finish.set()
+        await wait_for(checkpoint.reached)
+    assert effects == ["A step", "B completed step", "B incomplete step"]
+    assert a_results == ["A outcome"]
+    assert b_results == []
+
+    # Preserve A's original entry signal: during replay its step waits for B's
+    # interleaved records, so B must be scheduled before A can finish replay.
+    b_incomplete = b_retry
+    checkpoint = Gate()
+    a_result_received = asyncio.Event()
+    async with Workflow("task-tk10", workflow, storage=history) as resumed:
+        # A's completed task must replay despite B's records inside its former
+        # step interval; B must reach its new retry gate with nested work replayed.
+        await wait_for(b_retry.reached)
+        await wait_for(a_result_received)
+        assert a_results == ["A outcome", "A outcome"]
+        b_retry.release.set()
+        checkpoint.release.set()
+        await asyncio.wait_for(resumed, timeout=3)
+
+    assert effects == [
+        "A step", "B completed step", "B incomplete step", "B incomplete step",
+    ]
+    assert a_results == ["A outcome", "A outcome"]
+    assert b_results == ["B outcome"]
+
+
+@pytest.mark.asyncio
 async def test_awaited_task_exception_is_caught_and_replayed_from_step():
     # Scenario TK06: a child task's recorded step exception is replayed, caught
     # by its awaiting parent, and permits workflow continuation. The task body

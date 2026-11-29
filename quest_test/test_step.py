@@ -123,6 +123,61 @@ async def test_completed_nested_step_is_not_repeated_after_suspension():
 
 
 @pytest.mark.asyncio
+async def test_nested_and_prefix_colliding_steps_replay_across_reopens():
+    # Scenario ST10: nested completed steps and prefix-colliding names replay
+    # correctly across repeated suspension and reopening.
+    history = ListHistory()
+    effects = []
+    gate = Gate()
+
+    @step
+    async def child():
+        effects.append("child")
+        return "nested"
+
+    @step
+    async def outer():
+        effects.append("outer")
+        return await child()
+
+    @step
+    async def foo_bar():
+        effects.append("foo_bar")
+        return "long"
+
+    @step
+    async def foo():
+        effects.append("foo")
+        return "short"
+
+    async def workflow():
+        assert await outer() == "nested"
+        assert await foo_bar() == "long"
+        assert await foo() == "short"
+        await gate.wait()
+
+    # Execute all steps, then suspend at the workflow checkpoint.
+    async with Workflow("step-st10", workflow, storage=history):
+        await wait_for_gate(gate)
+    assert effects == ["outer", "child", "foo_bar", "foo"]
+
+    # Reopen and suspend again; completed step effects must not repeat.
+    gate = Gate()
+    async with Workflow("step-st10", workflow, storage=history):
+        await wait_for_gate(gate)
+    assert effects == ["outer", "child", "foo_bar", "foo"]
+
+    # Reopen once more and finish; the same public results replay without
+    # repeating any completed step bodies.
+    gate = Gate()
+    async with Workflow("step-st10", workflow, storage=history) as resumed:
+        await wait_for_gate(gate)
+        gate.release.set()
+        await asyncio.wait_for(resumed, timeout=2)
+    assert effects == ["outer", "child", "foo_bar", "foo"]
+
+
+@pytest.mark.asyncio
 async def test_incomplete_step_starts_again_from_its_body():
     # Scenario ST03: interruption at an await inside a step leaves it incomplete,
     # so replay begins the step body again and completes the new attempt.

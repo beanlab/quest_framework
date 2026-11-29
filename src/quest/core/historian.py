@@ -6,6 +6,7 @@ from typing import Callable
 
 from .history import History, HistoryRecord
 from .ledger import Ledger, LedgerEntry
+from .pruning import prune
 from .replay_stream import ReplayStream
 from .resources import ResourceManager
 from .serializer import NoOpSerializer
@@ -79,6 +80,7 @@ class Historian:
         self._unique_id_handler = UniqueIdHandler()
         await self._storage.load()
         self._ledger = Ledger(self._storage)
+        await prune(self._ledger)
         history = await self._ledger.get_records()
         self._external_events = [event for event in history if event.value['entry_type'] == 'invoke']
         self._other_events = [event for event in history if event.value['entry_type'] != 'invoke']
