@@ -270,39 +270,6 @@ class Historian:
 
         return wrapped
 
-    def _wrap_with_history_cleanup(self, func):
-        # When the workflow is complete, we clean up the remaining records in ledger
-        # Most of the records are cleaned up by the step pruning,
-        #  but step pruning always leaves behind the closing "step end" record
-        #  which we want to delete once the workflow is finished
-        #  (so we don't have a memory leak hanging on to obsolete records)
-
-        # So, we clear the history:
-        # 1) after the workflow finishes cleanly
-        # 2) after the workflow finished with an Exception of any kind
-        # 3) EXCEPT a suspending cancellation
-        # We can't use a `finally` because there is a condition (suspension)
-        #  in which it shouldn't be cleared.
-
-        @wraps(func)
-        async def wrapped(*args, **kwargs):
-            try:
-                result = await func(*args, **kwargs)
-                await self._ledger.clear()
-                return result
-
-            except asyncio.CancelledError as cancel:
-                if not is_suspension(cancel):
-                    await self._ledger.clear()
-                raise
-
-            except:
-                # Any other
-                await self._ledger.clear()
-                raise
-
-        return wrapped
-
     def _wrap_with_exception_handling(self, func):
         @wraps(func)
         async def wrapped(*args, **kwargs):
@@ -329,7 +296,6 @@ class Historian:
         #  to be cleaned up
         # And we want errors in any of these to properly close resource streams
         func = self._wrap_with_args_remembered(self._func, self._args, self._kwargs)
-        func = self._wrap_with_history_cleanup(func)
         func = self._wrap_with_exception_handling(func)
 
         # We use a TaskGroup here to ensure that the external_replay task
