@@ -4,6 +4,15 @@ from typing import Any, Callable, AsyncGenerator
 
 from .ledger import Ledger
 from .replay_stream import ReplayStream
+from .record_types import (
+    ACTION_ADD,
+    ACTION_INVOKE,
+    ACTION_INVOKE_EXTERNAL,
+    ACTION_REMOVE,
+    STATE_GET,
+    STATE_REMOVE,
+    STATE_SET,
+)
 from .suspension import raise_suspension
 from .utils import get_function_name
 from ..logs import quest_logger
@@ -209,7 +218,7 @@ class ResourceManager:
                 assert record['entry_type'] == record_type, str(record)
 
     async def set_state(self, task_id, identity: str, name: str, value, external: bool):
-        await self._with_single_record('set_state', task_id, identity, name, value)
+        await self._with_single_record(STATE_SET, task_id, identity, name, value)
 
         if identity not in self._state:
             self._state[identity] = {}
@@ -217,12 +226,12 @@ class ResourceManager:
         self._notify_resource_change(identity)
 
     async def get_state(self, task_id, identity, name):
-        await self._with_single_record('get_state', task_id, identity, name, None)
+        await self._with_single_record(STATE_GET, task_id, identity, name, None)
 
         return self._state[identity][name].value
 
     async def delete_state(self, task_id, identity: str, name: str):
-        await self._with_single_record('del_state', task_id, identity, name, None)
+        await self._with_single_record(STATE_REMOVE, task_id, identity, name, None)
         del self._state[identity][name]
         self._notify_resource_change(identity)
 
@@ -230,7 +239,7 @@ class ResourceManager:
         # TODO - raise if action already exists? Treat state differently (state currently overrides)
         # Maybe we need to have add_state, set_state separately...?
 
-        await self._with_single_record('add_action', task_id, identity, name, get_function_name(func))
+        await self._with_single_record(ACTION_ADD, task_id, identity, name, get_function_name(func))
 
         if identity not in self._actions:
             self._actions[identity] = {}
@@ -239,7 +248,7 @@ class ResourceManager:
             self._notify_resource_change(identity)
 
     async def remove_action(self, task_id, identity: str, name: str):
-        await self._with_single_record('remove_action', task_id, identity, name, None)
+        await self._with_single_record(ACTION_REMOVE, task_id, identity, name, None)
         action = self._actions[identity][name]
 
         del self._actions[identity][name]
@@ -259,11 +268,11 @@ class ResourceManager:
             return action is not None
 
     async def invoke_action(self, caller_task_id, identity: IDENTITY, name: str, *args, **kwargs):
-        await self._with_single_record('invoke_action', caller_task_id, identity, name, (args, kwargs))
+        await self._with_single_record(ACTION_INVOKE, caller_task_id, identity, name, (args, kwargs))
         return await self._actions[identity][name].func(*args, **kwargs)
 
     async def invoke_external_action(self, caller_task_id, identity: str, name: str, *args, **kwargs):
         await self._with_single_record(
-            'invoke_external_action', caller_task_id, identity, name, (identity, name, args, kwargs)
+            ACTION_INVOKE_EXTERNAL, caller_task_id, identity, name, (identity, name, args, kwargs)
         )
         return await self._actions[identity][name].func(*args, **kwargs)

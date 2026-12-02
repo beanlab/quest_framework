@@ -4,6 +4,7 @@ from functools import wraps
 
 from .ledger import Ledger
 from .replay_stream import ReplayStream
+from .record_types import TASK_COMPLETE, TASK_START
 from .suspension import suspend_task
 from .unique_ids import UniqueIdHandler
 from .utils import get_function_name
@@ -55,13 +56,13 @@ class TaskManager:
             if (next_record := await self._replay_stream.get_next_record(task_id)) is None:
                 await self._ledger.add_record(
                     task_id=task_id,
-                    entry_type='start_task',
+                    entry_type=TASK_START,
                     entry_id=task_id + '.start',
                     data=None
                 )
             else:
                 with next_record as record:
-                    assert record['entry_type'] == 'start_task'
+                    assert record['entry_type'] == TASK_START
                     assert record['task_id'] == task_id
 
             result = await func(*a, **kw)
@@ -69,14 +70,14 @@ class TaskManager:
             if (next_record := await self._replay_stream.get_next_record(task_id)) is None:
                 await self._ledger.add_record(
                     task_id=task_id,
-                    entry_type='complete_task',
+                    entry_type=TASK_COMPLETE,
                     entry_id=task_id + '.complete',
                     data=None
                 )
 
             else:
                 with next_record as record:
-                    assert record['entry_type'] == 'complete_task', str(record)
+                    assert record['entry_type'] == TASK_COMPLETE, str(record)
                     assert record['task_id'] == task_id, str(record)
 
             quest_logger.debug(f'Completing task {task_id}')

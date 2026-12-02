@@ -3,6 +3,7 @@ from typing import Callable, TypedDict, Any
 
 from .ledger import Ledger
 from .replay_stream import ReplayStream
+from .record_types import STEP_END, STEP_START
 from .serializer import StepSerializer
 from .suspension import is_suspension
 from .unique_ids import UniqueIdHandler
@@ -38,7 +39,7 @@ class StepHandler:
             quest_logger.debug(f'Starting step {func_name} with {args} and {kwargs}')
             await self._ledger.add_record(
                 task_id=task_id,
-                entry_type='start',
+                entry_type=STEP_START,
                 entry_id=step_id,
                 data=None
             )
@@ -48,7 +49,7 @@ class StepHandler:
                 quest_logger.debug(f'Skipping step {func_name}: {step_id}')
 
                 assert record['entry_id'] == step_id, f'{record["entry_id"]} != {step_id}'
-                if record['entry_type'] == 'end':
+                if record['entry_type'] == STEP_END:
                     # When sub-step records are pruned, only the 'end' record remains
                     # So when we replay, if we find an 'end' record at the beginning of the step,
                     #  it means the step has already completed and we should rehydrate the result
@@ -61,7 +62,7 @@ class StepHandler:
                     return deserialized_result
 
                 else:
-                    assert record['entry_type'] == 'start'
+                    assert record['entry_type'] == STEP_START
 
         return await self._run_step_with_task_prefix(task_id, step_id, func_name, func, *args, **kwargs)
 
@@ -92,7 +93,7 @@ class StepHandler:
 
             await self._ledger.add_record(
                 task_id=task_id,
-                entry_type='end',
+                entry_type=STEP_END,
                 entry_id=step_id,
                 data=StepResult(result=serialized_result, exception=None)
             )
@@ -107,7 +108,7 @@ class StepHandler:
                 serialized_exception = serialize_exception(cancel)
                 await self._ledger.add_record(
                     task_id=task_id,
-                    entry_type='end',
+                    entry_type=STEP_END,
                     entry_id=step_id,
                     data=StepResult(result=None, exception=serialized_exception)
                 )
@@ -121,7 +122,7 @@ class StepHandler:
 
             await self._ledger.add_record(
                 task_id=task_id,
-                entry_type='end',
+                entry_type=STEP_END,
                 entry_id=step_id,
                 data=StepResult(result=None, exception=serialized_exception)
             )

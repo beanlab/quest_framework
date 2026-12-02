@@ -31,7 +31,6 @@
 # Completed steps skip their internal work on replay.
 # Resources and external events may be pruned only when their effects are
 # entirely scoped to that step; chronological overlap alone is insufficient.
-# TODO: reconcile resource/event pruning with the current ledger record types.
 #
 # To prune correctly, I need to process the sequence like a tree
 # Each task and step is a separate branch. We can track these conceptual branches using record id prefix.
@@ -49,6 +48,7 @@
 # loading must stop; a fresh load can retry from the committed history.
 
 from .ledger import Ledger
+from .record_types import ACTION_REMOVE, EXTERNAL_INVOKE, STATE_REMOVE, STEP_END, STEP_START
 
 
 # TODO - right now this algorithm is O(len(records)^2)
@@ -68,13 +68,13 @@ async def prune(ledger: Ledger):
     # missing (as it is for legacy, already-pruned replay witnesses).
     for end_index in range(len(records) - 1, -1, -1):
         end = records[end_index].value
-        if end['entry_type'] != 'end':
+        if end['entry_type'] != STEP_END:
             continue
 
         step_id = end['entry_id']
         start_index = next((
             index for index in range(end_index - 1, -1, -1)
-            if records[index].value['entry_type'] == 'start'
+            if records[index].value['entry_type'] == STEP_START
                and records[index].value['entry_id'] == step_id
         ), None)
         # An end without a start is already a completed replay witness. Never
@@ -86,11 +86,11 @@ async def prune(ledger: Ledger):
         for stored in reversed(records[start_index + 1:end_index]):
             record = stored.value
             if _belongs_to_step(record['entry_id'], step_id):
-                if record['entry_type'] == 'delete_resource':
+                if record['entry_type'] in (STATE_REMOVE, ACTION_REMOVE):
                     end_of_life_resources.add(record['entry_id'])
                 to_delete[stored.key] = stored
 
-            if (record['entry_type'] == 'external'
+            if (record['entry_type'] == EXTERNAL_INVOKE
                     and record['entry_id'] in end_of_life_resources):
                 to_delete[stored.key] = stored
 

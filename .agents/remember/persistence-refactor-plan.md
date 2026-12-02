@@ -4,7 +4,7 @@
 
 Refactor ledger persistence and WorkflowManager persistence so Quest supports memory, JSON/filesystem, SQLite, and PostgreSQL without introducing SQL-specific logic into execution core. Preserve faithful replay, record-before-act, and best-effort external-effect semantics.
 
-**Current milestone:** the targeted History refactor is implemented. SQL history now uses individual rows. The manager still uses the deprecated blob prototype and its old lifecycle. Root-outcome retention and the proposed manager APIs are not implemented.
+**Current milestone:** the targeted History refactor is implemented. SQL history now uses individual rows. Step pruning now runs on history load rather than at step completion, with regression coverage for repeated reopening and interleaved sibling-task work. The manager still uses the deprecated blob prototype and its old lifecycle. Root-outcome retention and the proposed manager APIs are not implemented.
 
 This plan consolidates the author interview and subsequent decisions, including decisions that superseded early suggestions. It is a handoff and implementation roadmap, **not authorization to implement every phase without further discussion**. Work with the author on one bounded slice at a time.
 
@@ -24,10 +24,10 @@ Scratch reports contain supporting evidence but are not required session context
 
 - Inspect the current working tree. It contains intentional user and agent changes; do not revert, overwrite, or commit unrelated work.
 - Ask one question at a time when requirements or implementation scope are unclear. Present reasonable alternatives and a recommendation; do not silently resolve lifecycle policy questions.
-- Use interactive delegates for implementation when delegating. This work has used `myteam start .../delegate.md --model gpt-6.1-sol --interactive true`; honor the author's requested settings for each invocation.
+- Use `--interactive true` for **all delegates**, including investigation and review; the author reports a non-interactive-mode bug. Honor any other author-requested settings for each invocation.
 - Keep scope targeted. Do not fix unrelated framework defects or change behavior assertions merely to make a persistence refactor pass.
 - Put probes, logs and experiments under `.agents/scratch/`; maintain durable decisions and handoffs under `.agents/remember/`.
-- Do not inspect/run v3 tests. Relevant `src/v3/persistence.py` / `src/v3/history.py` inspection was authorized as a persistence reference, not general v3 exploration. Their blob/index design does not satisfy the new requirements unchanged.
+- Do not inspect/run v3 tests. The v3 code/tests were consolidated under `v3/` in commit `fb16d0f` (`consolidate v3 code`): source is now under `v3/v3/`, tests under `v3/tests/v3/`. Earlier inspection of persistence/history source (formerly `src/v3/persistence.py` / `src/v3/history.py`) was authorized as a persistence reference, not general v3 exploration. Their blob/index design does not satisfy the new requirements unchanged.
 
 ## 3. Settled architecture and requirements
 
@@ -133,9 +133,10 @@ Agreed intended policy, still deferred in code:
 - `core/history.py`: the current protocol and opaque wrappers above.
 - `core/ledger.py`: async append; wrapper snapshots; atomic bulk key removal. Ledger completion cleanup still exists.
 - `core/replay_stream.py`: replay retains wrappers and gates on storage keys, inspecting logical values for validation.
-- `core/step_handler.py`: awaited records and key-based pruning. Current outcome append and pruning are still separate operations; the interface permits a future combined mutation.
+- `core/step_handler.py`: awaited outcome records; no longer prunes at step completion. Completed step starts/interiors may remain until reopening.
+- `core/pruning.py`: startup pruning from a stable loaded snapshot. It finds exact matching start/end boundaries, removes completed step interiors and starts by storage key in one atomic removal, and retains completed-step end records. End-only witnesses are left intact; component-aware ID matching avoids confusing names such as `foo` and `foo_bar`. Interleaved sibling-task records must survive. Outcome append and pruning remain separate durability boundaries; root retention/terminal compaction is not implemented.
 - `core/tasks.py` and `core/resources.py`: writes awaited before protected task/resource behavior.
-- `core/historian.py`: load before replay; wrapper-aware event extraction and recording; existing completion cleanup/lifecycle retained.
+- `core/historian.py`: load, then await startup pruning before constructing replay/event views; wrapper-aware event extraction and recording. Existing completion cleanup/lifecycle is retained: normal completion/non-suspension failure still clears history.
 - External invocation remains a synchronous API returning an asyncio Task; its submission coroutine records before action execution, and awaiting it returns the action result, not a nested Task. Merely receiving the Task is not a durable acceptance acknowledgment. Any future two-stage acknowledgment API needs explicit discussion.
 
 ### Backends and deprecation
@@ -145,6 +146,16 @@ Agreed intended policy, still deferred in code:
 - `SQLHistory`: rows keyed by namespace and opaque key, explicit ordinal ordering and JSON payload. Indexed namespace/ordinal ordering; only append new rows/delete requested keys. Large delete sets are chunked inside one transaction. Cache/counter publish after commit. Reload derives the next ordinal from surviving maximum, not row count. Exclusive namespace ownership remains required.
 - SQL keeps the existing `quest_histories_v1` name deliberately so old document-format tables are rejected rather than becoming silently invisible behind a new table. No migration was added.
 - `BlobStorage`, `PersistentHistory`, `LocalFileSystemBlobStorage`, `InMemoryBlobStorage` are deprecated in docstrings (no runtime warnings), but still work. A private atomic JSON writer is shared by new filesystem history and the legacy adapter. **Remove deprecated APIs after manager migration**, not before.
+
+### Startup-pruning coverage and remaining limits
+
+- `quest_test/test_step.py::test_nested_and_prefix_colliding_steps_replay_across_reopens` covers completed nested work and prefix-colliding sibling names across repeated suspension/reopening, asserting public results and no repeated body effects rather than ledger layout.
+- `quest_test/test_task.py::test_pruning_preserves_completed_sibling_task_work_interleaved_in_step` deliberately records completed B work between A's step start/end, then verifies both results replay without repeated bodies.
+- `quest_test/test_task.py::test_pruning_preserves_incomplete_sibling_task_and_nested_completed_effect` interleaves B's completed effect and incomplete step inside A's interval; reopening skips A, preserves B's completed effect, and retries B's incomplete step.
+- These use real public Workflow/task/step APIs, bounded events/gates and ListHistory. They establish in-memory replay behavior, not process/disk durability.
+- The current algorithm can scan quadratically in history size; large-history performance is unmeasured. A dictionary indexing exact step boundaries plus a second component-aware ancestor pass was discussed, but not implemented.
+- Resource/event cleanup still contains legacy `delete_resource` / `external` branches, while current producers use other record types. Reconciling resource/event ownership remains a TODO, not a completed guarantee.
+- Atomic removal uses History.apply, but dedicated pruning-write failure/uncertain-commit recovery tests have not been added. Do not claim automatic framework-error suspension or safe reuse of uncertain caches.
 
 ### Fixed intermittent SQL recovery issue
 
@@ -232,11 +243,14 @@ This can move earlier if required for a safe preceding phase, but needs an expli
 poetry run pytest -q -o log_cli=false quest_test/test_*.py
 ```
 
-The shell selects root-level files only; no v3 discovery. **129 cases: 123 passed, 1 failed, 5 skipped.** Five skips were PostgreSQL (`QUEST_TEST_POSTGRES_URL` absent). The sole assertion failure was:
+The shell selects root-level files only; no v3 discovery. The latest full run, reported by the delegate after adding the concurrent-pruning regressions, had **132 cases: 125 passed, 2 failed, 5 skipped**. Five skips were PostgreSQL (`QUEST_TEST_POSTGRES_URL` absent). This supersedes the earlier 123 passed / 1 failed / 5 skipped observation. No new test run was performed solely to update this document.
 
-`quest_test/test_manager.py::test_manager_discovers_unfinished_workflow_after_abrupt_process_exit`
+Failures:
 
-A completed-step witness exists, but the fresh manager cannot discover registration (`KeyError: 'durable'`). This is the known MA13 gap tracked in [revisit-persistence](../backlog/revisit-persistence.md), not the resolved ordinal race.
+- `quest_test/test_manager.py::test_manager_discovers_unfinished_workflow_after_abrupt_process_exit`: a completed-step witness exists, but the fresh manager cannot discover registration (`KeyError: 'durable'`). This is the known MA13 gap tracked in [revisit-persistence](../backlog/revisit-persistence.md), not the resolved ordinal race.
+- `quest_test/test_integration.py::test_accepted_resource_action_replays_nested_effect_and_publishes_confirmation` (CX04): action replay, completed-effect suppression and confirmation assertions pass, then the test times out awaiting the root workflow result. Its service intentionally waits forever; action completion does not complete that root. A focused investigation reproduced the same timeout on an isolated `fb16d0f` baseline without the pruning changes, so this is not a pruning regression. The test/lifecycle mismatch remains unfixed. A scoped correction would remove the root-result expectation or explicitly let the service finish before awaiting it.
+
+Focused task/step/history validation after adding concurrency coverage: **38 passed, 5 skipped**. The full run and focused counts are separate runs, not cumulative evidence.
 
 Known `Future exception was never retrieved` diagnostics appeared for intentional workflow failures/replay mismatches. Do not call those fixed because assertions pass. Resource-stream exception diagnostics and [manager result-task lifecycle](../backlog/manager-result-task-lifecycle.md) remain separate concerns. The broader stream redesign is documented in [resource-stream-revisit.md](resource-stream-revisit.md); the older unobserved-exception backlog path referenced in previous plans is absent from the current tree. Historical unawaited `_store_result` warnings were not reproduced in that full run; the ownership issue is not claimed resolved.
 
@@ -263,11 +277,12 @@ The repeat-run numbers for the resolved SQL race came from the other session and
 | SQL history, engine helper, schema | `src/quest/extras/sql.py` |
 | Current manager and factories | `src/quest/manager.py`, `quest_test/testing_utils.py`, `src/demos/many_workflows.py` |
 | Historian setup, root execution, external replay | `src/quest/core/historian.py` |
-| Ledger, gates, steps, pruning | `core/ledger.py`, `core/replay_stream.py`, `core/step_handler.py` under `src/quest/` |
+| Ledger, gates, steps, startup pruning | `core/ledger.py`, `core/replay_stream.py`, `core/step_handler.py`, `core/pruning.py` under `src/quest/` |
 | Tasks/resources/suspension | `core/tasks.py`, `core/resources.py`, `core/suspension.py` under `src/quest/` |
 | Suspension-aware scope cleanup | `src/quest/authoring/decorators.py` |
 | Standalone wrapper / exports | `src/quest/core/workflow.py`, `src/quest/__init__.py` |
 | Backend and SQL correctness tests | `quest_test/test_history.py`, `quest_test/test_sql_history.py` |
+| Startup pruning and interleaved-task replay tests | `quest_test/test_step.py`, `quest_test/test_task.py` |
 | Manager and recovery acceptance | `quest_test/test_manager.py`, `test_persistence.py`, `test_process_recovery.py`, `test_integration.py` under `quest_test/` |
 
 Start by asking the author which bounded next phase they want to work through. Do not reimplement completed History work or begin the whole manager/core redesign solely from this handoff.

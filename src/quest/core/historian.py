@@ -7,6 +7,7 @@ from typing import Callable
 from .history import History, HistoryRecord
 from .ledger import Ledger, LedgerEntry
 from .pruning import prune
+from .record_types import EXTERNAL_INVOKE
 from .replay_stream import ReplayStream
 from .resources import ResourceManager
 from .serializer import NoOpSerializer
@@ -82,8 +83,8 @@ class Historian:
         self._ledger = Ledger(self._storage)
         await prune(self._ledger)
         history = await self._ledger.get_records()
-        self._external_events = [event for event in history if event.value['entry_type'] == 'invoke']
-        self._other_events = [event for event in history if event.value['entry_type'] != 'invoke']
+        self._external_events = [event for event in history if event.value['entry_type'] == EXTERNAL_INVOKE]
+        self._other_events = [event for event in history if event.value['entry_type'] != EXTERNAL_INVOKE]
         self._replay_stream = ReplayStream(self._other_events)
         self._step_handler = StepHandler(self._ledger, self._unique_id_handler, self._replay_stream, self._serializer)
         self._task_manager = TaskManager(self._ledger, self._unique_id_handler, self._replay_stream)
@@ -177,7 +178,7 @@ class Historian:
 
         async def record_and_invoke():
             await self._ledger.add_record(
-                self.external_task_id, 'invoke', action_id,
+                self.external_task_id, EXTERNAL_INVOKE, action_id,
                 (action_id, ident, name, args, kwargs)
             )
             return await self._external_invoke_action(action_id, ident, name, args, kwargs)
