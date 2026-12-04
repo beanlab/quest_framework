@@ -3,7 +3,6 @@ from dataclasses import dataclass
 from typing import Any, Callable, AsyncGenerator
 
 from .ledger import Ledger
-from .replay_stream import ReplayStream
 from .record_types import (
     ACTION_ADD,
     ACTION_INVOKE,
@@ -13,7 +12,9 @@ from .record_types import (
     STATE_REMOVE,
     STATE_SET,
 )
+from .replay_stream import ReplayStream
 from .suspension import raise_suspension
+from .unique_ids import UniqueIdHandler
 from .utils import get_function_name
 from ..logs import quest_logger
 
@@ -30,18 +31,16 @@ IDENTITY = str | None
 NAME = str
 
 
-def _create_resource_id(name: NAME, identity: IDENTITY) -> str:
-    return f'{name}|{identity}' if identity is not None else name
-
-
 @dataclass
 class Action:
+    resource_id: str
     func: Callable
     external: bool
 
 
 @dataclass
 class State:
+    resource_id: str
     value: Any
     external: bool
 
@@ -82,12 +81,13 @@ class ResourceStream:
 class ResourceManager:
     # TODO - when state is changed, publish resource updates!
 
-    def __init__(self, ledger: Ledger, replay_stream: ReplayStream):
+    def __init__(self, ledger: Ledger, replay_stream: ReplayStream, unique_ids: UniqueIdHandler):
         self._state: dict[IDENTITY, dict[NAME, State]] = {}
         self._actions: dict[IDENTITY, dict[NAME, Action]] = {}
 
         self._ledger = ledger
         self._replay_stream = replay_stream
+        self._unique_ids = unique_ids
 
         self._resource_streams_events: dict[IDENTITY, set[asyncio.Event]] = {}
         self._fatal_exception = asyncio.Future()
@@ -205,12 +205,16 @@ class ResourceManager:
         for event in self._resource_streams_events.get(identity, []):
             event.set()
 
-    async def _with_single_record(self, record_type, task_id, identity, name, value):
+    def _create_resource_id(self, task_id, identity, name):
+        resource_name = f'{name}|{identity}' if identity is not None else name
+        return self._unique_ids.get_unique_id(task_id, resource_name)
+
+    async def _with_single_record(self, record_type, task_id, resource_id, value):
         if (next_record := await self._replay_stream.get_next_record(task_id)) is None:
             await self._ledger.add_record(
                 task_id,
                 record_type,
-                _create_resource_id(name, identity),
+                resource_id,
                 value
             )
         else:
@@ -218,38 +222,51 @@ class ResourceManager:
                 assert record['entry_type'] == record_type, str(record)
 
     async def set_state(self, task_id, identity: str, name: str, value, external: bool):
-        await self._with_single_record(STATE_SET, task_id, identity, name, value)
-
         if identity not in self._state:
             self._state[identity] = {}
-        self._state[identity][name] = State(value, external)
+
+        if state := self._state[identity].get(name):
+            resource_id = state.resource_id
+        else:
+            resource_id = self._create_resource_id(task_id, identity, name)
+
+        await self._with_single_record(STATE_SET, task_id, resource_id, value)
+
+        self._state[identity][name] = State(resource_id, value, external)
         self._notify_resource_change(identity)
 
     async def get_state(self, task_id, identity, name):
-        await self._with_single_record(STATE_GET, task_id, identity, name, None)
+        state = self._state[identity][name]
 
-        return self._state[identity][name].value
+        await self._with_single_record(STATE_GET, task_id, state.resource_id, None)
+
+        return state.value
 
     async def delete_state(self, task_id, identity: str, name: str):
-        await self._with_single_record(STATE_REMOVE, task_id, identity, name, None)
+        state = self._state[identity][name]
+        await self._with_single_record(STATE_REMOVE, task_id, state.resource_id, None)
         del self._state[identity][name]
+        if not self._state[identity]:
+            del self._state[identity]
         self._notify_resource_change(identity)
 
     async def add_action(self, task_id, identity: str, name: str, func: Callable, external: bool):
         # TODO - raise if action already exists? Treat state differently (state currently overrides)
         # Maybe we need to have add_state, set_state separately...?
 
-        await self._with_single_record(ACTION_ADD, task_id, identity, name, get_function_name(func))
+        resource_id = self._create_resource_id(task_id, identity, name)
+        await self._with_single_record(ACTION_ADD, task_id, resource_id, get_function_name(func))
 
         if identity not in self._actions:
             self._actions[identity] = {}
-        self._actions[identity][name] = Action(func, external)
+
+        self._actions[identity][name] = Action(resource_id, func, external)
         if external:
             self._notify_resource_change(identity)
 
     async def remove_action(self, task_id, identity: str, name: str):
-        await self._with_single_record(ACTION_REMOVE, task_id, identity, name, None)
         action = self._actions[identity][name]
+        await self._with_single_record(ACTION_REMOVE, task_id, action.resource_id, None)
 
         del self._actions[identity][name]
         if not self._actions[identity]:
@@ -268,11 +285,13 @@ class ResourceManager:
             return action is not None
 
     async def invoke_action(self, caller_task_id, identity: IDENTITY, name: str, *args, **kwargs):
-        await self._with_single_record(ACTION_INVOKE, caller_task_id, identity, name, (args, kwargs))
-        return await self._actions[identity][name].func(*args, **kwargs)
+        action = self._actions[identity][name]
+        await self._with_single_record(ACTION_INVOKE, caller_task_id, action.resource_id, (args, kwargs))
+        return await action.func(*args, **kwargs)
 
     async def invoke_external_action(self, caller_task_id, identity: str, name: str, *args, **kwargs):
+        action = self._actions[identity][name]
         await self._with_single_record(
-            ACTION_INVOKE_EXTERNAL, caller_task_id, identity, name, (identity, name, args, kwargs)
+            ACTION_INVOKE_EXTERNAL, caller_task_id, action.resource_id, (identity, name, args, kwargs)
         )
-        return await self._actions[identity][name].func(*args, **kwargs)
+        return await action.func(*args, **kwargs)

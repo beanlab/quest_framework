@@ -51,5 +51,5 @@ if __name__ == '__main__':
     from quest.logs import set_suggested_log_format, enable_debug_logging
 
     set_suggested_log_format()
-    # enable_debug_logging()
+    enable_debug_logging()
     asyncio.run(main())

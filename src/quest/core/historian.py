@@ -4,6 +4,7 @@ from contextvars import ContextVar
 from functools import wraps
 from typing import Callable
 
+from . import signal_handling
 from .history import History, HistoryRecord
 from .ledger import Ledger, LedgerEntry
 from .pruning import prune
@@ -12,7 +13,6 @@ from .replay_stream import ReplayStream
 from .resources import ResourceManager
 from .serializer import NoOpSerializer
 from .serializer import StepSerializer
-from .signal_handling import track_workflow, untrack_workflow
 from .step_handler import StepHandler
 from .suspension import is_suspension, is_interrupt_suspension
 from .tasks import TaskManager
@@ -88,9 +88,9 @@ class Historian:
         self._replay_stream = ReplayStream(self._other_events)
         self._step_handler = StepHandler(self._ledger, self._unique_id_handler, self._replay_stream, self._serializer)
         self._task_manager = TaskManager(self._ledger, self._unique_id_handler, self._replay_stream)
-        self._resource_manager = ResourceManager(self._ledger, self._replay_stream)
+        self._resource_manager = ResourceManager(self._ledger, self._replay_stream, self._unique_id_handler)
 
-        track_workflow(self)
+        signal_handling.track_workflow(self)
 
         # We don't await the task because we want to decouple
         # the parent task from the workflow work,
@@ -110,7 +110,7 @@ class Historian:
             quest_logger.debug('Workflow %s not complete; suspending', self.workflow_id)
             self.signal_suspend()
 
-        untrack_workflow(self)
+        signal_handling.untrack_workflow(self)
 
         # Reconvert SIGINT back into the interrupt the outside world expected
         if is_interrupt_suspension(exc_val):

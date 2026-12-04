@@ -4,6 +4,7 @@ from typing import Any, TypedDict
 from .suspension import is_suspension
 from .history import History, HistoryRecord
 from .utils import get_current_timestamp
+from ..logs import quest_logger
 
 
 class LedgerEntry(TypedDict):
@@ -43,6 +44,7 @@ class Ledger:
             await self.clear()
             
     async def add_record(self, task_id, entry_type: str, entry_id: str, data):
+        quest_logger.debug('ADD_RECORD %s %s %s %s', task_id, entry_type, entry_id, data)
         await self._history.apply(append=(LedgerEntry(
             entry_type=entry_type,
             timestamp=get_current_timestamp().isoformat(),
