@@ -182,3 +182,59 @@ async def test_persistent_history_filesystem_replays_json_values_and_exception(t
     assert observed == [expected, expected]
     assert handled == [(ValueError, ("recorded", 23)), (ValueError, ("recorded", 23))]
     assert effects == ["payload", "failure"]
+
+
+@pytest.mark.asyncio
+async def test_filesystem_write_failure_suspends_workflow(tmp_path, monkeypatch):
+    # Scenario: a filesystem error while recording an external action suspends
+    # the workflow, as observed through its public task handle.
+    import os
+    from pathlib import Path
+
+    from quest import Action, FileSystemHistory
+
+    namespace = "write-failure-suspends-workflow"
+    destination = tmp_path / (namespace.encode("utf-8").hex() + ".json")
+    armed = False
+    failures = []
+    failure = OSError("injected history replacement failure")
+    real_replace = os.replace
+
+    def failing_replace(source, target, *args, **kwargs):
+        if armed and Path(target) == destination:
+            failures.append(failure)
+            raise failure
+        return real_replace(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    ready = asyncio.Event()
+    wait_forever = asyncio.Event()
+
+    async def accept_input():
+        pass
+
+    async def workflow():
+        async with Action("actor", "submit", accept_input):
+            ready.set()
+            await wait_forever.wait()
+
+    invocation = None
+    try:
+        async with Workflow(namespace, workflow, storage=FileSystemHistory(namespace, tmp_path)) as running:
+            workflow_handle = running.task
+            await asyncio.wait_for(ready.wait(), timeout=3)
+
+            # Fail only the external request's history commit; setup is complete
+            # and the workflow is waiting inside the public Action scope.
+            armed = True
+            invocation = running.invoke_action("actor", "submit")
+            done, _ = await asyncio.wait({workflow_handle}, timeout=3)
+
+            assert failures, "external action did not exercise the filesystem fault"
+            assert workflow_handle in done, "filesystem failure left the workflow running"
+            with pytest.raises(asyncio.CancelledError):
+                await workflow_handle
+    finally:
+        armed = False
+        if invocation is not None:
+            await asyncio.gather(invocation, return_exceptions=True)

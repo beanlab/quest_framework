@@ -10,8 +10,8 @@ _original_sig_handler = signal.getsignal(signal.SIGINT)
 def _our_handler(sig, frame):
     quest_logger.debug(f'Caught KeyboardInterrupt: {sig}')
     for historian in _running_workflows:
-        historian.signal_suspend()
-    raise_suspension(True)
+        historian.signal_suspend(KeyboardInterrupt())
+    raise_suspension(KeyboardInterrupt())
 
 
 def track_workflow(historian):

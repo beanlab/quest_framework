@@ -4,7 +4,7 @@
 
 Refactor ledger persistence and WorkflowManager persistence so Quest supports memory, JSON/filesystem, SQLite, and PostgreSQL without introducing SQL-specific logic into execution core. Preserve faithful replay, record-before-act, and best-effort external-effect semantics.
 
-**Current milestone:** the targeted History refactor is implemented. SQL history now uses individual rows. Step pruning now runs on history load rather than at step completion, with regression coverage for repeated reopening and interleaved sibling-task work. The manager still uses the deprecated blob prototype and its old lifecycle. Root-outcome retention and the proposed manager APIs are not implemented.
+**Current milestone:** the targeted History refactor, normal terminal-outcome replay, and resource/external pruning are implemented. Histories are retained after completion; completed user-function root steps replay their recorded outcome, while ordinary code outside recorded boundaries may reconstruct. Startup pruning removes completed step interiors and obsolete resource/external lifetimes. No automatic completion purge, single-record terminal compaction, or constant record-count target is intended. The manager still uses the deprecated blob prototype and its old lifecycle; broader core/action refactoring and manager APIs are not delivered. Storage-failure suspension/cache invalidation/uncertain-commit policy remains deferred.
 
 This plan consolidates the author interview and subsequent decisions, including decisions that superseded early suggestions. It is a handoff and implementation roadmap, **not authorization to implement every phase without further discussion**. Work with the author on one bounded slice at a time.
 
@@ -16,7 +16,7 @@ This plan consolidates the author interview and subsequent decisions, including 
 4. [working-with-quest.md](working-with-quest.md): reconstruction, task ordering, resource lifetimes and test-host coordination.
 5. Relevant current source and tests listed below.
 
-There is a separate, broader [core refactor](core-refactor.md), with background in [external-events-refactor.md](external-events-refactor.md). It changes the conceptual relationship between actions, tasks, steps and workflow start. **Coordinate root-outcome/lifecycle work with the author before choosing an execution boundary that conflicts with that direction.** The completed History integration does not implement that broader redesign.
+There is a separate, broader [core refactor](core-refactor.md), with background in [external-events-refactor.md](external-events-refactor.md). It changes the conceptual relationship between actions, tasks, steps and workflow start. **Coordinate any further execution-boundary/lifecycle changes with the author before choosing an approach that conflicts with that direction.** The completed History and targeted terminal replay work do not implement that broader redesign.
 
 Scratch reports contain supporting evidence but are not required session context. Prefer this document and current source over older scratch proposals.
 
@@ -93,17 +93,15 @@ These are agreed semantics, not the current implementation:
 - `cancel(workflow_id)` means permanent cancellation, including after restart. Persist intent before signalling; await actual task termination and async cleanup. Cooperative asyncio cancellation is assumed, not forcibly killing arbitrary Python code.
 - `suspend` means resumable interruption. Suspended work automatically resumes at manager startup. A public manual-suspend API is not settled; the recommendation has been to keep it internal initially.
 - Suspension must not append resource-withdrawal cleanup records; retain the committed path for reconstruction.
-- Removal is allowed only once execution has finished or been cancelled. It deletes registration **and history**; there is no unregister-but-archive option. Applications own long-term archival.
+- Removal is allowed only once execution has finished or been cancelled. Registration lifecycle/API semantics remain future work. Automatic history purge is not part of completion; the application author owns purge policy through persistence setup. Any manager-removal/history-purge coupling must be revisited rather than assumed, and applications own long-term archival.
 - Reject reuse of an existing ID, including a completed/cancelled retained workflow. Successful removal frees the ID.
 - Preserve namespace isolation. Authentication and entitlement to present identities remain application responsibilities.
 
-### 3.5 Root outcome direction
+### 3.5 Root outcome and retention
 
-The author proposed enclosing workflow execution in a root step so a completed history becomes a single retained result/exception record after internal pruning. The owner retains it or removes the workflow and forfeits retrieval.
+Normal Workflow replay now retrieves the retained outcome of the user-function root step (structured result, `None`, or failure type/arguments) without rerunning its body. Histories remain after completion; startup step pruning continues, but completion does not clear history. Ordinary code outside recorded boundaries may reconstruct on replay.
 
-This replaces the proposed separate manager outcome store/terminal handoff. History must not acquire manager-lifecycle responsibilities to implement it.
-
-The exact root boundary is still a design checkpoint: current argument remembering, top-level tasks, external actions and late completion markers extend beyond the user function's existing step. Root outcome persistence must precede loss of replay evidence; interrupted compaction must reopen coherently. Coordinate with the broader core/action refactor before implementing.
+There is no single-record terminal compaction and no constant-record-count goal. Do not add automatic history purge at completion. The application author owns purge policy through persistence setup. This targeted behavior does not deliver the broader core/action refactor; coordinate future execution-boundary work with that direction.
 
 ### 3.6 Storage failures
 
@@ -131,12 +129,12 @@ Agreed intended policy, still deferred in code:
 ### Core integration
 
 - `core/history.py`: the current protocol and opaque wrappers above.
-- `core/ledger.py`: async append; wrapper snapshots; atomic bulk key removal. Ledger completion cleanup still exists.
+- `core/ledger.py`: async append; wrapper snapshots; atomic bulk key removal. Completion no longer clears retained history.
 - `core/replay_stream.py`: replay retains wrappers and gates on storage keys, inspecting logical values for validation.
 - `core/step_handler.py`: awaited outcome records; no longer prunes at step completion. Completed step starts/interiors may remain until reopening.
-- `core/pruning.py`: startup pruning from a stable loaded snapshot. It finds exact matching start/end boundaries, removes completed step interiors and starts by storage key in one atomic removal, and retains completed-step end records. End-only witnesses are left intact; component-aware ID matching avoids confusing names such as `foo` and `foo_bar`. Interleaved sibling-task records must survive. Outcome append and pruning remain separate durability boundaries; root retention/terminal compaction is not implemented.
+- `core/pruning.py`: startup pruning from a stable loaded snapshot. It finds exact matching start/end boundaries, removes completed step interiors and starts by storage key in one atomic removal, and retains completed-step end records. End-only witnesses are left intact; component-aware ID matching avoids confusing names such as `foo` and `foo_bar`. Interleaved sibling-task records must survive. Outcome append and pruning remain separate durability boundaries; no single-record terminal compaction is intended.
 - `core/tasks.py` and `core/resources.py`: writes awaited before protected task/resource behavior.
-- `core/historian.py`: load, then await startup pruning before constructing replay/event views; wrapper-aware event extraction and recording. Existing completion cleanup/lifecycle is retained: normal completion/non-suspension failure still clears history.
+- `core/historian.py`: load, then await startup pruning before constructing replay/event views; wrapper-aware event extraction and recording. Histories are retained after normal completion and non-suspension failure; no automatic completion purge.
 - External invocation remains a synchronous API returning an asyncio Task; its submission coroutine records before action execution, and awaiting it returns the action result, not a nested Task. Merely receiving the Task is not a durable acceptance acknowledgment. Any future two-stage acknowledgment API needs explicit discussion.
 
 ### Backends and deprecation
@@ -147,15 +145,13 @@ Agreed intended policy, still deferred in code:
 - SQL keeps the existing `quest_histories_v1` name deliberately so old document-format tables are rejected rather than becoming silently invisible behind a new table. No migration was added.
 - `BlobStorage`, `PersistentHistory`, `LocalFileSystemBlobStorage`, `InMemoryBlobStorage` are deprecated in docstrings (no runtime warnings), but still work. A private atomic JSON writer is shared by new filesystem history and the legacy adapter. **Remove deprecated APIs after manager migration**, not before.
 
-### Startup-pruning coverage and remaining limits
+### Startup-pruning and terminal-replay coverage and remaining limits
 
-- `quest_test/test_step.py::test_nested_and_prefix_colliding_steps_replay_across_reopens` covers completed nested work and prefix-colliding sibling names across repeated suspension/reopening, asserting public results and no repeated body effects rather than ledger layout.
-- `quest_test/test_task.py::test_pruning_preserves_completed_sibling_task_work_interleaved_in_step` deliberately records completed B work between A's step start/end, then verifies both results replay without repeated bodies.
-- `quest_test/test_task.py::test_pruning_preserves_incomplete_sibling_task_and_nested_completed_effect` interleaves B's completed effect and incomplete step inside A's interval; reopening skips A, preserves B's completed effect, and retries B's incomplete step.
-- These use real public Workflow/task/step APIs, bounded events/gates and ListHistory. They establish in-memory replay behavior, not process/disk durability.
-- The current algorithm can scan quadratically in history size; large-history performance is unmeasured. A dictionary indexing exact step boundaries plus a second component-aware ancestor pass was discussed, but not implemented.
-- Resource/event cleanup still contains legacy `delete_resource` / `external` branches, while current producers use other record types. Reconciling resource/event ownership remains a TODO, not a completed guarantee.
-- Atomic removal uses History.apply, but dedicated pruning-write failure/uncertain-commit recovery tests have not been added. Do not claim automatic framework-error suspension or safe reuse of uncertain caches.
+- `quest_test/test_pruning.py` covers obsolete descendant resource/external work across nested completed scopes and reused names; continuing-only and empty invocations are preserved; mixed obsolete/continuing invocation dependencies raise `ValueError` before mutation; component-prefix-colliding interleaved external siblings survive. Obsolete lifetimes are unioned before invocation classification; deletion is one atomic apply.
+- Resource creation IDs are unique via the shared `UniqueIdHandler`; each resource operation's `entry_id` is the exact creation resource ID, and `task_id` identifies the caller. No new record field or payload envelope was added. Record types are centralized in `core/record_types.py`; state removal is `remove_state`.
+- `quest_test/test_terminal_reopen.py` verifies structured success, `None`, and failure type/arguments across ListHistory, filesystem and SQLite; nested task success/failure, repeated opens, and accepted external action replay with nested effect are covered. Optional PostgreSQL coverage skips when not configured.
+- Existing step/task regressions cover nested/prefix-colliding scopes, interleaved sibling work, and incomplete sibling retry. The fresh-process terminal outcome case has not been added; backend replay tests are not proof of abrupt-process manager recovery.
+- The current algorithm's large-history performance is unmeasured. Atomic pruning removal exists, but dedicated write-failure/uncertain-commit recovery and framework-error suspension/cache invalidation are not implemented. Async cleanup warnings also remain unresolved.
 
 ### Fixed intermittent SQL recovery issue
 
@@ -167,14 +163,15 @@ The fix skips Action withdrawal on Quest suspension, consistent with State/Resou
 
 - Durable manager registration before execution; MA13 still fails.
 - A new manager-storage interface or its memory/filesystem/SQL implementations.
-- Retained root outcomes/single-record completion histories.
-- The proposed join/cancel/remove lifecycle and removal of separate manager results.
+- The broader core/action refactor and proposed join/cancel/remove lifecycle; separate manager results remain in the old implementation.
 - Framework-error storage suspension, cache invalidation and uncertain-commit recovery policy.
-- Full PostgreSQL verification, performance guarantees, distributed ownership or corruption/power-loss recovery guarantees.
+- Resolution of async cleanup warnings; full PostgreSQL verification; fresh-process terminal-outcome coverage; performance guarantees, distributed ownership or corruption/power-loss recovery guarantees.
+
+Normal root-outcome replay and resource/external pruning are implemented as described above; do not list root retention or single-record compaction as outstanding. Do not claim all core issues are addressed.
 
 Do not infer those capabilities from the successful History tests.
 
-Current manager facts: `manager.py` takes BlobStorage and a separate synchronous HistoryFactory, reloads registry/result blobs on entry, primarily persists manager state on exit, schedules `_store_result` callbacks, and removes registration on completion. These are the old semantics to replace, not the agreed end state.
+Current manager facts: `manager.py` takes BlobStorage and a separate synchronous HistoryFactory, reloads registry/result blobs on entry, primarily persists manager state on exit, schedules `_store_result` callbacks, and removes registration on completion. These are the old semantics to replace, not the agreed end state. The author has assigned history purge policy to the application through persistence setup. How that affects the previously agreed manager removal/history-deletion coupling must be explicitly revisited; this session did not settle a replacement manager-removal API.
 
 ## 6. Recommended staged work
 
@@ -182,29 +179,20 @@ Current manager facts: `manager.py` takes BlobStorage and a separate synchronous
 
 Discuss one item at a time; do not ask the author to approve a large implementation package.
 
-1. How should root-outcome retention fit the parallel core/action refactor? Decide the minimal execution boundary and sequencing before changing Historian lifecycle.
-2. Define the manager-store protocol and how it is paired with each history implementation. Do not force every backend to masquerade as SQL or expose SQL sessions in core.
-3. Define durable manager removal/history deletion, including filesystem crash recovery. Sharing an engine alone does not make separate calls one transaction. SQL should use a shared transaction; filesystem needs a recoverable strategy before claiming equivalent behavior. Keep coordination outside History.
-4. Settle representation/acknowledgment of permanent cancellation and framework suspension; determine how they survive restart without business execution.
+1. Define the manager-store protocol and how it is paired with each history implementation. Do not force every backend to masquerade as SQL or expose SQL sessions in core.
+2. Revisit manager registration/removal and application-owned history purge policy. Do not assume removal automatically purges history or silently prescribe crash-atomic purge semantics; settle the public API and setup responsibility with the author.
+3. Settle representation/acknowledgment of permanent cancellation and framework suspension; determine how they survive restart without business execution.
+4. Coordinate the broader core/action refactor with any future execution-boundary changes; normal terminal replay is implemented and single-record compaction is not a goal.
 
 Other queued choices: final API names; whether any auto-removal policy is needed beyond default retention; aliases durability/collision rules; optional schema setup controls; obsolete AWS adapter disposition. Public suspend is not a required initial feature.
 
-### Phase B — retain workflow root outcomes
+### Phase B — maintain and extend terminal replay
 
-After resolving Phase A's lifecycle boundary:
-
-- Reuse normal step result/exception recording rather than adding a second result parser.
-- Enclose relevant argument/task/resource/external-event records; replacing one `clear` call is not sufficient.
-- Preserve incomplete histories on suspension and stop suspension-time writes.
-- Commit the terminal outcome before pruning needed evidence; use atomic apply where appropriate. Account for a crash between older separate outcome/pruning boundaries and coherent recovery.
-- Reopening completed history must return/raise its retained outcome with no business-body execution and no growing residue of task markers.
-- Preserve observer publication/invocation barriers and terminal stream behavior. Declare the durable completion acknowledgment boundary.
-
-Deliver focused public Workflow tests for result/exception replay, nested tasks and steps, external requests, repeated suspension, and terminal compaction/reopen.
+Normal retained-outcome replay is implemented and covered for structured result, `None`, failure type/arguments, nested tasks, repeated reopening, and accepted external action with nested effects. Do not add single-record terminal compaction or automatic completion purge. If changing the recorded execution boundary as part of the broader core/action refactor, preserve these replay guarantees and explicitly test crash/reopen behavior. Fresh-process terminal-outcome coverage remains unverified.
 
 ### Phase C — manager storage and durable registration
 
-- Introduce the small manager-specific interface based on agreed operations: load registrations, register, persist cancellation intent, remove with associated history cleanup. Method names/schema are not prescribed here.
+- Introduce the small manager-specific interface based on agreed operations: load registrations, register, persist cancellation intent, and remove registrations. Settle any history-cleanup coordination with the author in light of application-owned purge policy. Method names/schema are not prescribed here.
 - Implement memory, filesystem and SQL stores. Reuse safety-critical filesystem helpers, not the deprecated generic blob abstraction. Keep SQL implementations optional and share the application engine with SQLHistory where desired.
 - Persist registration before execution and reject duplicates durably; recover original workflow type/arguments on startup. Keep namespace isolation and explicit caller-owned engine lifecycle.
 - Keep completed registrations until removal; do not add a separate terminal-result table or unregistered-history lookup API.
@@ -214,7 +202,7 @@ Deliver focused public Workflow tests for result/exception replay, nested tasks 
 
 - Implement join through managed Workflow tasks/replay; shield execution from join-waiter cancellation.
 - Durable permanent cancel intent before signal; await task termination and cleanup. A crash after intent must not restart unwanted business execution. Retained cancelled workflows remain joinable as cancelled.
-- Remove only after execution ends, deleting both registration and history with agreed crash semantics. Only then permit ID reuse. Do not silently orphan history or archive it inside Quest.
+- Settle registration removal, ID reuse, and application-owned history purge setup with the author. Do not assume completion purges history, couple manager removal to implicit history deletion, or add an archive policy inside Quest.
 - Replace old `_results`, `_store_result` outcome persistence and obsolete get-result/deletion policy paths as their responsibilities disappear.
 - Own/drain background tasks at shutdown; propagate suspension/failure coherently. Do not incidentally change unrelated author-managed task lifetime contracts.
 
@@ -243,16 +231,16 @@ This can move earlier if required for a safe preceding phase, but needs an expli
 poetry run pytest -q -o log_cli=false quest_test/test_*.py
 ```
 
-The shell selects root-level files only; no v3 discovery. The latest full run, reported by the delegate after adding the concurrent-pruning regressions, had **132 cases: 125 passed, 2 failed, 5 skipped**. Five skips were PostgreSQL (`QUEST_TEST_POSTGRES_URL` absent). This supersedes the earlier 123 passed / 1 failed / 5 skipped observation. No new test run was performed solely to update this document.
+The shell selects root-level files only; no v3 discovery. The latest full run reported **152 cases: 142 passed, 2 failed, 8 skipped, 1 warning**. PostgreSQL was among the optional skipped coverage; `QUEST_TEST_POSTGRES_URL` was not configured. No fresh-process terminal-outcome test was run. No new test run was performed solely to update this document.
 
 Failures:
 
 - `quest_test/test_manager.py::test_manager_discovers_unfinished_workflow_after_abrupt_process_exit`: a completed-step witness exists, but the fresh manager cannot discover registration (`KeyError: 'durable'`). This is the known MA13 gap tracked in [revisit-persistence](../backlog/revisit-persistence.md), not the resolved ordinal race.
-- `quest_test/test_integration.py::test_accepted_resource_action_replays_nested_effect_and_publishes_confirmation` (CX04): action replay, completed-effect suppression and confirmation assertions pass, then the test times out awaiting the root workflow result. Its service intentionally waits forever; action completion does not complete that root. A focused investigation reproduced the same timeout on an isolated `fb16d0f` baseline without the pruning changes, so this is not a pruning regression. The test/lifecycle mismatch remains unfixed. A scoped correction would remove the root-result expectation or explicitly let the service finish before awaiting it.
+- `quest_test/test_integration.py::test_accepted_resource_action_replays_nested_effect_and_publishes_confirmation` (CX04): replayed accepted action, nested completed-effect suppression and confirmation assertions pass, but the test times out awaiting the root manager result because its service intentionally waits forever. The replay scenario passes; manager/root lifecycle expectation remains unresolved.
 
-Focused task/step/history validation after adding concurrency coverage: **38 passed, 5 skipped**. The full run and focused counts are separate runs, not cumulative evidence.
+Focused pruning/step/task validation plus the targeted terminal external-action replay: **24 passed, 1 warning**. The full and focused counts are separate runs, not cumulative evidence.
 
-Known `Future exception was never retrieved` diagnostics appeared for intentional workflow failures/replay mismatches. Do not call those fixed because assertions pass. Resource-stream exception diagnostics and [manager result-task lifecycle](../backlog/manager-result-task-lifecycle.md) remain separate concerns. The broader stream redesign is documented in [resource-stream-revisit.md](resource-stream-revisit.md); the older unobserved-exception backlog path referenced in previous plans is absent from the current tree. Historical unawaited `_store_result` warnings were not reproduced in that full run; the ownership issue is not claimed resolved.
+The full run emitted a `PytestUnraisableExceptionWarning` from a `Historian._run` coroutine (`RuntimeError: coroutine ignored GeneratorExit`) during resource cleanup. The focused run also emitted an unraisable coroutine cleanup warning. Async cleanup warnings remain unresolved; do not treat passing assertions as fixing them. Resource-stream and manager result-task lifecycle concerns remain separate.
 
 The repeat-run numbers for the resolved SQL race came from the other session and are separate evidence, not a new full run performed while writing this plan. Reverify after code changes.
 
@@ -282,7 +270,8 @@ The repeat-run numbers for the resolved SQL race came from the other session and
 | Suspension-aware scope cleanup | `src/quest/authoring/decorators.py` |
 | Standalone wrapper / exports | `src/quest/core/workflow.py`, `src/quest/__init__.py` |
 | Backend and SQL correctness tests | `quest_test/test_history.py`, `quest_test/test_sql_history.py` |
-| Startup pruning and interleaved-task replay tests | `quest_test/test_step.py`, `quest_test/test_task.py` |
+| Startup pruning and interleaved-task replay tests | `quest_test/test_pruning.py`, `quest_test/test_step.py`, `quest_test/test_task.py` |
+| Retained terminal outcome replay | `quest_test/test_terminal_reopen.py` |
 | Manager and recovery acceptance | `quest_test/test_manager.py`, `test_persistence.py`, `test_process_recovery.py`, `test_integration.py` under `quest_test/` |
 
 Start by asking the author which bounded next phase they want to work through. Do not reimplement completed History work or begin the whole manager/core redesign solely from this handoff.

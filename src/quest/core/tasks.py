@@ -96,7 +96,7 @@ class TaskManager:
 
         return task
 
-    def signal_suspend(self):
+    def signal_suspend(self, cause=None):
         # Cancelling these in reverse order is important
         # If a parent thread cancels, it will cancel a child.
         # We want to be the one that cancels every task,
@@ -111,5 +111,5 @@ class TaskManager:
         quest_logger.debug('Signalling suspend to %s', self._open_tasks)
         for task in list(reversed(self._open_tasks)):
             if not (task.done() or task.cancelled() or task.cancelling()):
-                quest_logger.debug(f'Suspending task {task.get_name()}')
-                suspend_task(task)
+                quest_logger.debug(f'Suspending task %s because of %s', task.get_name(), cause)
+                suspend_task(task, cause)

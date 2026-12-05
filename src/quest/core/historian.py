@@ -77,6 +77,8 @@ class Historian:
         self._storage = storage if storage is not None else ListHistory()
         self._serializer = serializer
 
+        self._is_suspending = False
+
     async def __aenter__(self):
         self._unique_id_handler = UniqueIdHandler()
         await self._storage.load()
@@ -97,6 +99,7 @@ class Historian:
         # allowing them to run independently
         self.workflow_task: asyncio.Task = self.run()
         self._workflow_complete = False
+        self._is_suspending = False
 
         return self
 
@@ -108,14 +111,14 @@ class Historian:
         # If the workflow is not yet complete, we want the Historian to suspend.
         if not self._workflow_complete:
             quest_logger.debug('Workflow %s not complete; suspending', self.workflow_id)
-            self.signal_suspend()
+            self.signal_suspend(exc_val)
 
         signal_handling.untrack_workflow(self)
 
         # Reconvert SIGINT back into the interrupt the outside world expected
         if is_interrupt_suspension(exc_val):
             quest_logger.debug('Converting cancellation back to SIGINT')
-            raise KeyboardInterrupt from exc_val
+            raise KeyboardInterrupt() from exc_val
 
         # Swallow regular suspensions as the Historian is their boundary
         #  and the Historian is now exiting
@@ -184,8 +187,11 @@ class Historian:
             return await self._external_invoke_action(action_id, ident, name, args, kwargs)
 
         # Preserve the synchronous Task-returning public API and its result.
-        # The action cannot start until its request has committed.
-        return asyncio.create_task(record_and_invoke(), name=action_id + '.submit')
+        # The action cannot start until its request has committed. A suspension
+        # while recording this external request must suspend the workflow too.
+        task = asyncio.create_task(record_and_invoke(), name=action_id + '.submit')
+        task.add_done_callback(self._task_suspension_callback)
+        return task
 
     def _external_invoke_action(self, action_id, ident, name, args, kwargs) -> asyncio.Task:
         async def action(*_args, **_kwargs):
@@ -235,7 +241,7 @@ class Historian:
         # Historian.run will launch these two tasks via a TaskGroup.create factory
 
         parent_task_id = self._get_current_task_id()
-        return self._task_manager.start_task(
+        task = self._task_manager.start_task(
             parent_task_id,
             func,
             args,
@@ -243,6 +249,15 @@ class Historian:
             task_name=task_name,
             task_factory=self._task_factory_with_historian_context(task_factory),
         )
+        task.add_done_callback(self._task_suspension_callback)
+        return task
+
+    def _task_suspension_callback(self, task: asyncio.Task):
+        try:
+            task.exception()
+        except asyncio.CancelledError as cancel:
+            if is_suspension(cancel):
+                self.signal_suspend(cancel.args[0][1])
 
     def _task_factory_with_historian_context(self, task_factory):
         def create_task(coroutine, name=None):
@@ -342,12 +357,17 @@ class Historian:
                                task_factory=asyncio.create_task)
 
     @logged
-    def signal_suspend(self):
+    def signal_suspend(self, cause=None):
         # This function is synchronous because it is called by the SIGINT handler,
         #  which requires a synchronous function
+
+        if self._is_suspending:
+            return
+
+        self._is_suspending = True
 
         # The resource streams need to know to stop streaming resources
         self._resource_manager.signal_suspension()
 
         # This raises a suspension cancellation on ALL tasks
-        self._task_manager.signal_suspend()
+        self._task_manager.signal_suspend(cause)
