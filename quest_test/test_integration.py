@@ -8,9 +8,11 @@ from quest import (
     Action,
     IdentityQueue,
     InMemoryBlobStorage,
+    PersistentHistory,
     Queue,
     Resource,
     State,
+    Workflow,
     action,
     alias,
     step,
@@ -203,15 +205,18 @@ async def test_external_id_alias_routes_filtered_queue_across_restart_and_withdr
 
 @pytest.mark.asyncio
 async def test_accepted_resource_action_replays_nested_effect_and_publishes_confirmation():
-    # CX04: a manager-routed request enters a Resource action with nested steps.
-    # Stop after the first nested effect completes but before the action finishes;
-    # replay recovers the accepted request, skips that completed effect, then the
-    # public confirmation state lets a caller with a lost response verify success.
+    # CX04: a public Workflow accepts a request through a Resource action with
+    # nested steps. Stop after the first nested effect completes but before the
+    # action finishes; replay recovers the accepted request, skips that completed
+    # effect, then the confirmation state lets a caller with a lost response verify success.
     storage = InMemoryBlobStorage()
     first_effects = []
     first_checkpoint = asyncio.Event()
     continue_action = asyncio.Event()
     action_finished = asyncio.Event()
+
+    def fresh_history():
+        return PersistentHistory("cx04", storage)
 
     @step
     async def prepare_request(request_id):
@@ -247,11 +252,11 @@ async def test_accepted_resource_action_replays_nested_effect_and_publishes_conf
         resource = RequestResource()
         async with resource as active:
             confirmation = active.confirmed
+            # This service intentionally stays alive after the action completes.
             await asyncio.Event().wait()
 
-    async with manager_factory(storage, "cx04", {"service": service}) as manager:
-        await manager.start_workflow("service", "orders", delete_on_finish=False)
-        async with manager.resource_stream("orders", [None]) as stream:
+    async with Workflow("cx04", service, storage=fresh_history()) as first:
+        async with first.resource_stream([None]) as stream:
             initial = await snapshot_matching(
                 stream,
                 lambda view: (None, "request.accept") in view.actions
@@ -259,32 +264,31 @@ async def test_accepted_resource_action_replays_nested_effect_and_publishes_conf
                 TIMEOUT,
             )
             assert initial.state == [(None, "confirmation", None)]
-        response = asyncio.create_task(manager.invoke_action("orders", None, "request.accept", "order-7"))
-        await wait_for(first_checkpoint, TIMEOUT)
-        assert first_effects == ["order-7"]
-        # The already-observed initial snapshot contains no success confirmation;
-        # the action has not yet passed its completion gate.
-
-    if not response.done():
-        response.cancel()
-    await asyncio.gather(response, return_exceptions=True)
+            # This task represents the accepted invocation; the workflow context
+            # is deliberately suspended before its result can be returned.
+            request = first.invoke_action(None, "request.accept", "order-7")
+            await wait_for(first_checkpoint, TIMEOUT)
+            assert first_effects == ["order-7"]
+            # Do not wait on request: it cannot resolve while the action is gated.
+        # Leaving the context suspends the accepted invocation in retained history.
 
     first_checkpoint = asyncio.Event()
     continue_action = asyncio.Event()
     action_finished = asyncio.Event()
     confirmation = None
-    async with manager_factory(storage, "cx04", {"service": service}) as resumed:
+    async with Workflow("cx04", service, storage=fresh_history()) as resumed:
+        # Replay reaches the same post-effect gate using the accepted history.
         await wait_for(first_checkpoint, TIMEOUT)
         assert first_effects == ["order-7"]
         continue_action.set()
         await wait_for(action_finished, TIMEOUT)
-        async with resumed.resource_stream("orders", [None]) as stream:
+        async with resumed.resource_stream([None]) as stream:
             published = await snapshot_matching(
                 stream,
                 lambda view: (None, "confirmation", "committed:order-7") in view.state,
                 TIMEOUT,
             )
             assert published.state == [(None, "confirmation", "committed:order-7")]
-        assert await asyncio.wait_for(resumed.get_workflow_result("orders"), TIMEOUT) is None
+        # The service intentionally waits forever; do not await the root task.
 
     assert first_effects == ["order-7"]

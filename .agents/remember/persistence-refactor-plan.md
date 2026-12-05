@@ -4,7 +4,7 @@
 
 Refactor ledger persistence and WorkflowManager persistence so Quest supports memory, JSON/filesystem, SQLite, and PostgreSQL without introducing SQL-specific logic into execution core. Preserve faithful replay, record-before-act, and best-effort external-effect semantics.
 
-**Current milestone:** the targeted History refactor, normal terminal-outcome replay, and resource/external pruning are implemented. Histories are retained after completion; completed user-function root steps replay their recorded outcome, while ordinary code outside recorded boundaries may reconstruct. Startup pruning removes completed step interiors and obsolete resource/external lifetimes. No automatic completion purge, single-record terminal compaction, or constant record-count target is intended. The manager still uses the deprecated blob prototype and its old lifecycle; broader core/action refactoring and manager APIs are not delivered. Storage-failure suspension/cache invalidation/uncertain-commit policy remains deferred.
+**Current milestone:** the targeted History refactor, normal terminal-outcome replay, resource/external pruning, and suspension on append-write failures are implemented. Histories are retained after completion; completed user-function root steps replay their recorded outcome, while ordinary code outside recorded boundaries may reconstruct. Startup pruning removes completed step interiors and obsolete resource/external lifetimes. No automatic completion purge, single-record terminal compaction, or constant record-count target is intended. On an append failure, the affected workflow suspends with the cause carried through task cancellation; the host explicitly reopens it to reload history. This does not convert every direct History operation into suspension or establish a general cache invalidation/unknown-commit protocol. The manager still uses the deprecated blob prototype and its old lifecycle; broader core/action refactoring and manager APIs are not delivered.
 
 This plan consolidates the author interview and subsequent decisions, including decisions that superseded early suggestions. It is a handoff and implementation roadmap, **not authorization to implement every phase without further discussion**. Work with the author on one bounded slice at a time.
 
@@ -105,14 +105,11 @@ There is no single-record terminal compaction and no constant-record-count goal.
 
 ### 3.6 Storage failures
 
-Agreed intended policy, still deferred in code:
+**Implemented for append writes through `Ledger.add_record`:** it catches `BaseException` from `History.apply(append=...)` and raises framework suspension carrying the original cause. Historian's suspension callbacks cover managed tasks, including external-submission tasks; `signal_suspend` cancels the workflow's tasks, and the `(SUSPENDED, cause)` cancellation payload preserves the cause as cancellation propagates. The focused public-API filesystem test verifies that failure to replace the history file while recording an external action ends/cancels the workflow task. The agreed recovery policy is to preserve committed history and have the host explicitly reopen the affected workflow; re-entry loads history again. There is no automatic retry/resume loop.
 
-- A storage outage raises suspension carrying a framework-error indication, not a recorded business exception or terminal root failure.
-- Stop the affected workflow and its managed tasks. Other workflows whose writes succeed may continue; no manager-wide outage broadcast.
-- Suspension propagates to join awaiters, who must distinguish it from ordinary failure and permanent cancellation.
-- Preserve committed history and resumability. Failed registration must not launch execution.
-- Host initiates recovery. No automatic retry/resume loop initially.
-- Define cancellation during commit, unknown commit outcome, invalidated caches and safe reload explicitly; do not silently retry collisions or continue with stale state.
+**Resolved startup-error policy:** history loading and startup pruning happen before workflow execution starts. Errors propagate to the host and abort opening; there is no running workflow to suspend. Do not catch these errors merely to convert them into suspension or continue into replay. The host may explicitly reopen, which reloads durable history, including when a pruning write may have committed before reporting failure. No dedicated test of this straight-line exception propagation is required; revisit testing if startup gains recovery, background loading, or execution scheduling before loading/pruning completes.
+
+**Coverage boundary / remaining policy:** this is not a universal History-backend error adapter. Direct `History` operations outside `Ledger.add_record` are not converted by this catch; startup load/pruning propagation is intentional, not missing suspension coverage. Do not infer that cache invalidation or a general unknown-commit protocol has been implemented. A possibly committed append is resolved on explicit reopen by loading durable records and replaying; no dedicated unknown-commit/crash fault-injection test currently verifies this. Failed registration semantics remain future manager work.
 
 ### 3.7 SQL, schema and performance
 
@@ -151,7 +148,7 @@ Agreed intended policy, still deferred in code:
 - Resource creation IDs are unique via the shared `UniqueIdHandler`; each resource operation's `entry_id` is the exact creation resource ID, and `task_id` identifies the caller. No new record field or payload envelope was added. Record types are centralized in `core/record_types.py`; state removal is `remove_state`.
 - `quest_test/test_terminal_reopen.py` verifies structured success, `None`, and failure type/arguments across ListHistory, filesystem and SQLite; nested task success/failure, repeated opens, and accepted external action replay with nested effect are covered. Optional PostgreSQL coverage skips when not configured.
 - Existing step/task regressions cover nested/prefix-colliding scopes, interleaved sibling work, and incomplete sibling retry. The fresh-process terminal outcome case has not been added; backend replay tests are not proof of abrupt-process manager recovery.
-- The current algorithm's large-history performance is unmeasured. Atomic pruning removal exists, but dedicated write-failure/uncertain-commit recovery and framework-error suspension/cache invalidation are not implemented. Async cleanup warnings also remain unresolved.
+- The current algorithm's large-history performance is unmeasured. Append-write failures through `Ledger.add_record` suspend the affected workflow, covered by the focused filesystem replacement-failure test. Startup load/pruning errors intentionally propagate and abort opening before execution starts; they do not need suspension conversion or a dedicated exception-propagation test. Unknown-commit/crash fault injection and a general cache invalidation protocol are not implemented or tested. Async cleanup warnings also remain unresolved; the focused pass does not verify them fixed.
 
 ### Fixed intermittent SQL recovery issue
 
@@ -164,7 +161,7 @@ The fix skips Action withdrawal on Quest suspension, consistent with State/Resou
 - Durable manager registration before execution; MA13 still fails.
 - A new manager-storage interface or its memory/filesystem/SQL implementations.
 - The broader core/action refactor and proposed join/cancel/remove lifecycle; separate manager results remain in the old implementation.
-- Framework-error storage suspension, cache invalidation and uncertain-commit recovery policy.
+- A universal suspension adapter for History operations outside append writes through `Ledger.add_record`; general cache invalidation and unknown-commit/crash recovery policy. Startup load/pruning errors intentionally propagate before execution and are resolved policy, not outstanding suspension work.
 - Resolution of async cleanup warnings; full PostgreSQL verification; fresh-process terminal-outcome coverage; performance guarantees, distributed ownership or corruption/power-loss recovery guarantees.
 
 Normal root-outcome replay and resource/external pruning are implemented as described above; do not list root retention or single-record compaction as outstanding. Do not claim all core issues are addressed.
@@ -181,7 +178,7 @@ Discuss one item at a time; do not ask the author to approve a large implementat
 
 1. Define the manager-store protocol and how it is paired with each history implementation. Do not force every backend to masquerade as SQL or expose SQL sessions in core.
 2. Revisit manager registration/removal and application-owned history purge policy. Do not assume removal automatically purges history or silently prescribe crash-atomic purge semantics; settle the public API and setup responsibility with the author.
-3. Settle representation/acknowledgment of permanent cancellation and framework suspension; determine how they survive restart without business execution.
+3. Settle representation/acknowledgment of permanent cancellation and restart semantics. Append-write suspension is implemented at `Ledger.add_record`; startup load/pruning errors intentionally propagate and abort opening. Manager-level durable suspension semantics remain future work.
 4. Coordinate the broader core/action refactor with any future execution-boundary changes; normal terminal replay is implemented and single-record compaction is not a goal.
 
 Other queued choices: final API names; whether any auto-removal policy is needed beyond default retention; aliases durability/collision rules; optional schema setup controls; obsolete AWS adapter disposition. Public suspend is not a required initial feature.
@@ -208,12 +205,12 @@ Normal retained-outcome replay is implemented and covered for structured result,
 
 ### Phase E — storage failure policy
 
-This can move earlier if required for a safe preceding phase, but needs an explicit decision:
+Append-write failure suspension is already implemented through `Ledger.add_record`; keep future work bounded and agree any expanded scope explicitly:
 
-- Classify storage errors outside the business-exception path, including errors during result serialization/commit/pruning as appropriate.
-- Suspend only affected execution, carrying the framework reason through awaiters.
-- Prevent post-suspension cleanup writes and stale cache use; define commit cancellation/unknown outcome handling.
-- Test actual persistence/recovery boundaries, not just Python exceptions injected before I/O. Agree fault-injection techniques before adding low-level write-boundary tests.
+- Startup load/pruning failure policy is resolved: propagate errors to the host and abort opening before execution starts. No suspension conversion or dedicated straight-line exception-propagation test is needed; revisit if startup ordering or error handling changes. Classify any other direct-History failures only as needed.
+- Preserve the existing behavior of suspending only the affected workflow and carrying the cause through task cancellation. Manager-level durable suspension semantics are not delivered.
+- Define any broader stale-cache and cancellation/unknown-commit policy only if required. Explicit host reopen reloads durable history; there is no retry loop or storage redesign requirement.
+- The public-API filesystem test injects an `os.replace` failure on the append path. It does not cover unknown-commit/crash fault injection; agree any further low-level tests before adding them.
 
 ### Phase F — remove the prototype and finish validation
 
@@ -233,14 +230,25 @@ poetry run pytest -q -o log_cli=false quest_test/test_*.py
 
 The shell selects root-level files only; no v3 discovery. The latest full run reported **152 cases: 142 passed, 2 failed, 8 skipped, 1 warning**. PostgreSQL was among the optional skipped coverage; `QUEST_TEST_POSTGRES_URL` was not configured. No fresh-process terminal-outcome test was run. No new test run was performed solely to update this document.
 
-Failures:
+Failures from that historical run (CX04 has since been resolved; MA13 remains outstanding):
 
 - `quest_test/test_manager.py::test_manager_discovers_unfinished_workflow_after_abrupt_process_exit`: a completed-step witness exists, but the fresh manager cannot discover registration (`KeyError: 'durable'`). This is the known MA13 gap tracked in [revisit-persistence](../backlog/revisit-persistence.md), not the resolved ordinal race.
-- `quest_test/test_integration.py::test_accepted_resource_action_replays_nested_effect_and_publishes_confirmation` (CX04): replayed accepted action, nested completed-effect suppression and confirmation assertions pass, but the test times out awaiting the root manager result because its service intentionally waits forever. The replay scenario passes; manager/root lifecycle expectation remains unresolved.
+
+**CX04 — resolved, not outstanding:** `quest_test/test_integration.py::test_accepted_resource_action_replays_nested_effect_and_publishes_confirmation` now uses standalone public `Workflow` with retained `PersistentHistory`; it does not await the intentionally non-terminating root service. It verifies recovery of an accepted action, suppression of a completed nested effect, and publication of confirmation after reopening. Focused test: **1 passed in 0.09s**. The full integration module: **4 passed in 0.13s**. Both runs emitted the known `Historian._run` `coroutine ignored GeneratorExit`/pending-task cleanup warning; this remains unresolved. These are new focused results, not a rerun of the historical full suite.
 
 Focused pruning/step/task validation plus the targeted terminal external-action replay: **24 passed, 1 warning**. The full and focused counts are separate runs, not cumulative evidence.
 
-The full run emitted a `PytestUnraisableExceptionWarning` from a `Historian._run` coroutine (`RuntimeError: coroutine ignored GeneratorExit`) during resource cleanup. The focused run also emitted an unraisable coroutine cleanup warning. Async cleanup warnings remain unresolved; do not treat passing assertions as fixing them. Resource-stream and manager result-task lifecycle concerns remain separate.
+The full run emitted a `PytestUnraisableExceptionWarning` from a `Historian._run` coroutine (`RuntimeError: coroutine ignored GeneratorExit`) during resource cleanup. The earlier focused run also emitted an unraisable coroutine cleanup warning. Async cleanup warnings remain unresolved; do not treat passing assertions as fixing them. Resource-stream and manager result-task lifecycle concerns remain separate.
+
+### Subsequent focused persistence-error verification
+
+After the historical full run above, the main agent reported:
+
+```sh
+poetry run pytest -q -o log_cli=false quest_test/test_persistence.py
+```
+
+Result: **5 passed in 0.30s**, including `test_filesystem_write_failure_suspends_workflow`. This focused public-API test permits a low-level `os.replace` fault injection, verifies the filesystem append-write failure is exercised, and observes that the workflow task finishes as cancelled. It does not retain a separate managed-child cleanup witness or cover unknown-commit/crash behavior. Startup load/pruning errors intentionally propagate before execution; a dedicated test of that straight-line propagation is not required. This is additive focused evidence, not a new full-suite run; the historical full-run counts and failures above remain the last full baseline. This focused pass does not establish that the earlier cleanup warnings are fixed.
 
 The repeat-run numbers for the resolved SQL race came from the other session and are separate evidence, not a new full run performed while writing this plan. Reverify after code changes.
 
