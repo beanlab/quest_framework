@@ -1,9 +1,11 @@
-"""Optional async SQLAlchemy row histories (SQLite and PostgreSQL).
+"""Optional async SQLAlchemy histories and KV stores (SQLite and PostgreSQL).
 
-Applications own the AsyncEngine and must dispose it. One owner per namespace;
-this backend does not provide distributed workflow locking. Manager persistence
-and lifecycle are deliberately separate from this history interface.
+Applications own the AsyncEngine and must dispose it. History and manager KV
+stores can share an engine, but remain separate storage interfaces. One owner
+per namespace; these backends do not provide distributed workflow locking.
 """
+import asyncio
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from uuid import uuid4
 
@@ -13,11 +15,12 @@ try:
         delete, inspect, insert, select,
     )
     from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+    from sqlalchemy.schema import CreateTable
 except ImportError as error:
-    raise ImportError("SQL histories require quest.py[sql] and an async database driver.") from error
+    raise ImportError("SQL storage requires quest.py[sql] and an async database driver.") from error
 
 from ..core.history import HistoryRecord
-from ..persistence import ListHistory
+from ..persistence import JSONValue, KeyValueStore, ListHistory
 
 _metadata = MetaData()
 # Retain the document backend's name so old data cannot silently disappear when
@@ -30,6 +33,12 @@ _histories = Table(
     Column('payload', JSON, nullable=False),
 )
 Index('quest_histories_v1_order', _histories.c.namespace, _histories.c.ordinal, unique=True)
+_key_values = Table(
+    'quest_key_values_v1', _metadata,
+    Column('namespace', String, primary_key=True),
+    Column('key', String, primary_key=True),
+    Column('payload', JSON, nullable=False),
+)
 _DELETE_CHUNK = 500  # Plus namespace: below even SQLite's legacy 999 bind limit.
 
 
@@ -52,8 +61,24 @@ def _validate_schema(connection):
         raise ValueError('Incompatible Quest history schema; explicit migration required')
 
 
+def _validate_key_value_schema(connection):
+    inspector = inspect(connection)
+    columns = {column['name']: column for column in inspector.get_columns(_key_values.name)}
+    primary = inspector.get_pk_constraint(_key_values.name)['constrained_columns']
+    compatible = (
+        columns.keys() == {'namespace', 'key', 'payload'}
+        and primary == ['namespace', 'key']
+        and all(not column['nullable'] for column in columns.values())
+        and all(isinstance(columns[name]['type'], type_) for name, type_ in (
+            ('namespace', String), ('key', String), ('payload', JSON),
+        ))
+    )
+    if not compatible:
+        raise ValueError('Incompatible Quest key/value schema; explicit migration required')
+
+
 def create_history_engine(url: str, **options) -> AsyncEngine:
-    """Build a caller-owned engine, e.g. sqlite+aiosqlite:///quest.db.
+    """Build a caller-owned engine for either store, e.g. sqlite+aiosqlite:///quest.db.
 
     PostgreSQL URLs use postgresql+asyncpg://. Drivers are optional extras.
     """
@@ -81,7 +106,7 @@ class SQLHistory[T](ListHistory[T]):
                 if await connection.run_sync(lambda conn: inspect(conn).has_table(_histories.name)):
                     await connection.run_sync(_validate_schema)
                 else:
-                    await connection.run_sync(_metadata.create_all)
+                    await connection.run_sync(lambda conn: _histories.create(conn))
                     await connection.run_sync(_validate_schema)
                 rows = (await connection.execute(
                     select(_histories.c.key, _histories.c.ordinal, _histories.c.payload)
@@ -123,3 +148,66 @@ class SQLHistory[T](ListHistory[T]):
                 ))
             self._records = ()
             self._next_ordinal = 0
+
+
+class SQLKeyValueStore(KeyValueStore):
+    """Transactional JSON rows keyed by namespace and opaque string key.
+
+    Construction performs no I/O. The first operation creates or validates the
+    KV table; incompatible existing schemas are rejected without migration.
+    Reads query SQL directly, so no explicit load or cache invalidation is needed.
+    Each operation owns a short transaction and serializes access on this instance.
+    The caller owns the engine and can share it with SQLHistory.
+    """
+
+    def __init__(self, namespace: str, engine: AsyncEngine):
+        self._namespace = namespace
+        self._engine = engine
+        self._lock = asyncio.Lock()
+        self._initialized = False
+
+    @asynccontextmanager
+    async def _transaction(self):
+        async with self._lock:
+            async with self._engine.begin() as connection:
+                if not self._initialized:
+                    await connection.execute(CreateTable(_key_values, if_not_exists=True))
+                    await connection.run_sync(_validate_key_value_schema)
+                yield connection
+            # Publish setup only after the transaction has committed successfully.
+            self._initialized = True
+
+    def _key_filter(self, key: str):
+        return (
+            _key_values.c.namespace == self._namespace,
+            _key_values.c.key == key,
+        )
+
+    async def put(self, key: str, value: JSONValue) -> None:
+        payload = deepcopy(value)
+        async with self._transaction() as connection:
+            # A transactional replacement avoids dialect-specific upsert APIs.
+            # Exclusive namespace ownership and the instance lock serialize puts.
+            await connection.execute(delete(_key_values).where(*self._key_filter(key)))
+            await connection.execute(insert(_key_values).values(
+                namespace=self._namespace, key=key, payload=payload,
+            ))
+
+    async def remove(self, key: str) -> None:
+        async with self._transaction() as connection:
+            await connection.execute(delete(_key_values).where(*self._key_filter(key)))
+
+    async def has_key(self, key: str) -> bool:
+        async with self._transaction() as connection:
+            result = await connection.execute(
+                select(_key_values.c.key).where(*self._key_filter(key))
+            )
+            return result.first() is not None
+
+    async def items(self) -> list[tuple[str, JSONValue]]:
+        async with self._transaction() as connection:
+            rows = (await connection.execute(
+                select(_key_values.c.key, _key_values.c.payload)
+                .where(_key_values.c.namespace == self._namespace)
+            )).all()
+            return [(key, payload) for key, payload in rows]

@@ -10,7 +10,20 @@ root-level test migration are wholly unfinished. Other deferred work remains.
   detached `items` snapshots. `InMemoryKeyValueStore` and
   `FileSystemKeyValueStore(root_folder)` are implemented and publicly exported.
   Filesystem KV uses one atomically replaced JSON file per opaque key; store
-  directories must be distinct from history directories. SQL KV is not delivered.
+  directories must be distinct from history directories.
+- `quest.extras.sql.SQLKeyValueStore(namespace, engine)` is now implemented
+  alongside SQLHistory. It uses one JSON row per namespace/key, lazy compatible
+  schema setup, short transactions, and instance-serialized operations. Put
+  atomically deletes/reinserts a single key; reads query SQL directly, with no
+  explicit load or cache. SQL dependencies remain optional, and both interfaces
+  can share the caller-owned engine. History table creation is scoped to its own
+  table so it does not implicitly create or modify KV storage.
+- Targeted SQL KV tests cover fresh-engine durability, detached JSON/null values,
+  namespace isolation, per-instance concurrency, concurrent SQLite namespace
+  initialization, rollback after a failed replacement, schema rejection without
+  modification, and real manager suspension/reopen followed by terminal cleanup
+  of both SQL registration and history. The manager test uses fresh store/history
+  objects sharing an engine; it is not an abrupt-process SQL recovery test.
 - The author removed legacy blob/PersistentHistory implementations; their stale
   public exports and active root-level test references have now been removed.
   Demos and optional adapters have not been migrated by this test-refresh task.
@@ -33,11 +46,14 @@ root-level test migration are wholly unfinished. Other deferred work remains.
   `DuplicateAliasException` is exported. Tests preserve routing, withdrawal,
   collision, restart, and identity separation, and cover cancellation via alias.
 - Latest validation: `poetry run pytest -q -o log_cli=false quest_test/test_*.py`:
-  **135 passed, 2 warnings**. No v3 tests were inspected or run. Async cleanup /
-  GeneratorExit warnings and unobserved-future diagnostics remain unresolved.
-  Log: `.agents/scratch/test-refresh-with-alias.log` (scratch, not durable evidence).
+  **142 passed, 3 skipped, 2 warnings** after SQL KV implementation. The three
+  PostgreSQL cases skipped because `QUEST_TEST_POSTGRES_URL` was unset; PostgreSQL
+  support is not verified by the SQLite results. No v3 tests were inspected or
+  run. Async cleanup / GeneratorExit warnings and unobserved-future diagnostics
+  remain unresolved. Log: `.agents/scratch/sql-kv-full-suite.log` (scratch, not
+  durable evidence).
 
-Still outstanding: SQL manager KV, manager argument serialization through the
+Still outstanding: manager argument serialization through the
 application serializer, demo/optional-adapter migration, durable interrupted
 cancellation/cleanup validation, and the other core/failure-policy work below.
 
