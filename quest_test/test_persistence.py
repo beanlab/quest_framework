@@ -1,10 +1,10 @@
-"""Public-API recovery scenarios for PersistentHistory."""
+"""Public-API replay and filesystem History recovery scenarios."""
 
 import asyncio
 
 import pytest
 
-from quest import InMemoryBlobStorage, LocalFileSystemBlobStorage, PersistentHistory, Workflow, step
+from quest import FileSystemHistory, ListHistory, Workflow, step
 from testing_utils import Gate, wait_for_gate
 
 
@@ -12,7 +12,7 @@ from testing_utils import Gate, wait_for_gate
 async def test_persistent_history_reopens_completed_progress_for_replay():
     # Scenario PH01: record a completed step, create a fresh history instance
     # over the same backend, and replay it before continuing the workflow.
-    storage = InMemoryBlobStorage()
+    storage = ListHistory()
     effects, observed = [], []
     gate = Gate()
 
@@ -33,7 +33,7 @@ async def test_persistent_history_reopens_completed_progress_for_replay():
         observed.append(await finish(first))
 
     def new_history():
-        return PersistentHistory("ph01-progress", storage)
+        return storage
 
     # The first run completes and records its first step, then is suspended.
     async with Workflow("ph01-progress", workflow, storage=new_history()):
@@ -55,7 +55,7 @@ async def test_persistent_history_reopens_completed_progress_for_replay():
 async def test_persistent_history_accumulates_progress_across_reopens():
     # Scenario PH02: each reconstruction completes one more step before
     # suspension; the final reconstruction replays the accumulated prefix.
-    storage = InMemoryBlobStorage()
+    storage = ListHistory()
     effects, reconstructed = [], []
     gates = {1: Gate(), 2: Gate()}
 
@@ -74,7 +74,7 @@ async def test_persistent_history_accumulates_progress_across_reopens():
         assert values == [1, 2, 3]
 
     def new_history():
-        return PersistentHistory("ph02-progress", storage)
+        return storage
 
     # First attempt records only the first result before suspension.
     async with Workflow("ph02-progress", workflow, storage=new_history()):
@@ -101,8 +101,9 @@ async def test_persistent_history_accumulates_progress_across_reopens():
 async def test_persistent_history_namespaces_are_isolated_in_shared_storage():
     # Scenario PH03: two workflows interleave progress in one backend. Fresh
     # histories reopen each namespace independently without cross-contamination.
-    storage = InMemoryBlobStorage()
+    storage = ListHistory()
     effects = []
+    histories = {"left": ListHistory(), "right": ListHistory()}
     gates = {"left": Gate(), "right": Gate()}
 
     @step
@@ -118,7 +119,7 @@ async def test_persistent_history_namespaces_are_isolated_in_shared_storage():
         return workflow
 
     def new_history(side):
-        return PersistentHistory(f"ph03-{side}", storage)
+        return histories[side]
 
     # Interleave the histories: each records its first step before either is resumed.
     async with Workflow("ph03-left", make_workflow("left"), storage=new_history("left")):
@@ -165,7 +166,7 @@ async def test_persistent_history_filesystem_replays_json_values_and_exception(t
 
     def new_history():
         # A fresh storage/history instance reads JSON written by the prior run.
-        return PersistentHistory("ph06-json", LocalFileSystemBlobStorage(tmp_path))
+        return FileSystemHistory("ph06-json", tmp_path)
 
     # Record both step outcomes, then suspend with the completed history intact.
     async with Workflow("ph06-json", workflow, storage=new_history()):

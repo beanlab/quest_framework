@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from quest import Action, InMemoryBlobStorage, Queue, State, alias
+from quest import Action, DuplicateAliasException, InMemoryKeyValueStore, Queue, alias
 from testing_utils import in_memory_manager, snapshot_matching, wait_for
 
 
@@ -15,7 +15,14 @@ def manager_factory(storage, namespace, workflows):
 
 @pytest.fixture
 def memory_storage():
-    return InMemoryBlobStorage()
+    return InMemoryKeyValueStore()
+
+
+async def wait_for_cleanup(manager, workflow_id):
+    async def cleaned_up():
+        while manager.has_workflow(workflow_id):
+            await asyncio.sleep(0.01)
+    await asyncio.wait_for(cleaned_up(), TIMEOUT)
 
 
 async def visible(manager, workflow_id, identity, predicate):
@@ -43,7 +50,7 @@ async def test_alias_routes_streams_and_actions_without_replacing_canonical_id(m
                 await finish.wait()
 
     async with manager_factory(memory_storage, "al01", {"flow": flow}) as manager:
-        await manager.start_workflow("flow", "canonical")
+        await manager.start_workflow("canonical", "flow")
         await wait_for(ready, TIMEOUT)
         for route in ("canonical", "external-thread"):
             view = await visible(manager, route, None, lambda v: (None, "inbox.put") in v.actions)
@@ -53,7 +60,7 @@ async def test_alias_routes_streams_and_actions_without_replacing_canonical_id(m
         assert await asyncio.wait_for(receipts.get(), TIMEOUT) == "alias"
         assert await asyncio.wait_for(receipts.get(), TIMEOUT) == "canonical"
         finish.set()
-        assert await asyncio.wait_for(manager.get_workflow_result("canonical"), TIMEOUT) is None
+        await wait_for_cleanup(manager, "canonical")
     assert received == ["alias", "canonical"]
 
 
@@ -91,15 +98,15 @@ async def test_alias_withdrawal_on_normal_and_caught_exception_releases_name(mem
         await visible(manager, "reusable", None, lambda _: True)
         first_normal_exit.set()
         await wait_for(exception_scope_exited, TIMEOUT)
-        with pytest.raises(KeyError):
+        with pytest.raises(ValueError):
             manager.resource_stream("reusable", [None])
         assert manager.has_workflow("first")
         await manager.start_workflow("second", "second")
         await wait_for(second_entered, TIMEOUT)
         await visible(manager, "reusable", None, lambda _: True)
         finish.set()
-        await asyncio.wait_for(manager.get_workflow_result("first"), TIMEOUT)
-        await asyncio.wait_for(manager.get_workflow_result("second"), TIMEOUT)
+        await wait_for_cleanup(manager, "first")
+        await wait_for_cleanup(manager, "second")
 
 
 @pytest.mark.asyncio
@@ -122,27 +129,22 @@ async def test_alias_conflict_rejects_second_registration_without_hijacking_rout
         try:
             async with alias("contended"):
                 raise AssertionError("conflicting alias registration unexpectedly succeeded")
-        except (AssertionError, asyncio.TimeoutError):
-            raise
-        except Exception as error:
-            message = str(error).lower()
-            assert "contended" in message and "already exists" in message, (
-                f"expected duplicate alias rejection for 'contended', got: {error!r}"
-            )
+        except DuplicateAliasException as error:
+            assert 'contended' in str(error) and 'already exists' in str(error)
             second_rejected.set()
         async with Action(None, "who", lambda: _record(calls, "second")):
             await finish.wait()
 
     async with manager_factory(memory_storage, "al03", {"first": first, "second": second}) as manager:
-        await manager.start_workflow("first", "canonical-one")
-        await manager.start_workflow("second", "canonical-two")
+        await manager.start_workflow("canonical-one", "first")
+        await manager.start_workflow("canonical-two", "second")
         await wait_for(second_rejected, TIMEOUT)
         assert await asyncio.wait_for(manager.invoke_action("canonical-one", None, "who"), TIMEOUT) == "first"
         assert await asyncio.wait_for(manager.invoke_action("canonical-two", None, "who"), TIMEOUT) == "second"
         assert await asyncio.wait_for(manager.invoke_action("contended", None, "who"), TIMEOUT) == "first"
         finish.set()
-        await asyncio.wait_for(manager.get_workflow_result("canonical-one"), TIMEOUT)
-        await asyncio.wait_for(manager.get_workflow_result("canonical-two"), TIMEOUT)
+        await wait_for_cleanup(manager, "canonical-one")
+        await wait_for_cleanup(manager, "canonical-two")
     assert calls == ["first", "second", "first"]
 
 
@@ -171,20 +173,20 @@ async def test_withdrawing_one_alias_keeps_other_aliases_and_canonical_route(mem
                 await finish.wait()
 
     async with manager_factory(memory_storage, "al04", {"flow": flow}) as manager:
-        await manager.start_workflow("flow", "canonical")
+        await manager.start_workflow("canonical", "flow")
         await wait_for(aliases_entered, TIMEOUT)
         # Both aliases are simultaneously live, then only the nested alias exits.
         await visible(manager, "one", None, lambda v: (None, "ping") in v.actions)
         await visible(manager, "two", None, lambda v: (None, "ping") in v.actions)
         end_inner.set()
         await wait_for(inner_exited, TIMEOUT)
-        with pytest.raises(KeyError):
+        with pytest.raises(ValueError):
             manager.resource_stream("two", [None])
         for route in ("canonical", "one"):
             await visible(manager, route, None, lambda v: (None, "ping") in v.actions)
             assert await asyncio.wait_for(manager.invoke_action(route, None, "ping", route), TIMEOUT) == route
         finish.set()
-        await asyncio.wait_for(manager.get_workflow_result("canonical"), TIMEOUT)
+        await wait_for_cleanup(manager, "canonical")
     assert calls == ["canonical", "one"]
 
 
@@ -209,11 +211,11 @@ async def test_graceful_manager_restart_reconstructs_only_active_alias_scopes(me
 
     workflows = {"flow": flow, "ended": ended}
     async with manager_factory(memory_storage, "al05", workflows) as manager:
-        await manager.start_workflow("flow", "active")
+        await manager.start_workflow("active", "flow")
         await wait_for(entered_active, TIMEOUT)
         await manager.start_workflow("ended", "ended")
         await wait_for(ended_scope, TIMEOUT)
-        with pytest.raises(KeyError):
+        with pytest.raises(ValueError):
             manager.resource_stream("ended-alias", [None])
 
     entered_active = asyncio.Event()
@@ -221,12 +223,12 @@ async def test_graceful_manager_restart_reconstructs_only_active_alias_scopes(me
     keep_active = asyncio.Event()
     async with manager_factory(memory_storage, "al05", workflows) as resumed:
         await wait_for(entered_active, TIMEOUT)
-        with pytest.raises(KeyError):
+        with pytest.raises(ValueError):
             resumed.resource_stream("ended-alias", [None])
         await visible(resumed, "live-alias", None, lambda _: True)
         keep_active.set()
-        await asyncio.wait_for(resumed.get_workflow_result("active"), TIMEOUT)
-        await asyncio.wait_for(resumed.get_workflow_result("ended"), TIMEOUT)
+        await wait_for_cleanup(resumed, "active")
+        await wait_for_cleanup(resumed, "ended")
 
 
 @pytest.mark.asyncio
@@ -245,12 +247,82 @@ async def test_alias_routing_does_not_grant_resource_identity(memory_storage):
                 await finish.wait()
 
     async with manager_factory(memory_storage, "al06", {"flow": flow}) as manager:
-        await manager.start_workflow("flow", "canonical")
+        await manager.start_workflow("canonical", "flow")
         await wait_for(ready, TIMEOUT)
         with pytest.raises(Exception) as rejection:
             await asyncio.wait_for(manager.invoke_action("thread-identity", "thread-identity", "private"), TIMEOUT)
         assert not isinstance(rejection.value, asyncio.TimeoutError)
         assert await asyncio.wait_for(manager.invoke_action("thread-identity", "authorized", "private"), TIMEOUT) == "ok"
         finish.set()
-        await asyncio.wait_for(manager.get_workflow_result("canonical"), TIMEOUT)
+        await wait_for_cleanup(manager, "canonical")
     assert calls == ["ok"]
+
+
+@pytest.mark.asyncio
+async def test_aliases_and_canonical_workflow_ids_cannot_shadow_each_other(memory_storage):
+    # Scenario AL07: an alias cannot claim an existing canonical ID, and a
+    # workflow start cannot claim a name currently reserved by an alias.
+    ready = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def owner():
+        async with alias("reserved"):
+            ready.set()
+            await finish.wait()
+
+    async def other():
+        await finish.wait()
+
+    async with manager_factory(memory_storage, "al07", {"owner": owner, "other": other}) as manager:
+        await manager.start_workflow("canonical", "owner")
+        await wait_for(ready, TIMEOUT)
+        with pytest.raises(DuplicateAliasException):
+            await manager.register_alias("canonical", "canonical")
+        with pytest.raises(ValueError):
+            await manager.start_workflow("reserved", "other")
+        assert manager.has_workflow("canonical")
+        assert manager.has_workflow("reserved")
+        finish.set()
+        await wait_for_cleanup(manager, "canonical")
+
+
+@pytest.mark.asyncio
+async def test_cancel_through_alias_waits_for_cleanup_and_releases_all_routes(memory_storage):
+    # Scenario AL08: alias cancellation reaches the canonical workflow, waits
+    # for asynchronous author cleanup, and frees both scoped and direct aliases.
+    ready, entered_cleanup, release_cleanup, cleaned = (asyncio.Event() for _ in range(4))
+
+    async def flow():
+        async with alias("scoped"):
+            ready.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                entered_cleanup.set()
+                await release_cleanup.wait()
+                cleaned.set()
+
+    async with manager_factory(memory_storage, "al08", {"flow": flow}) as manager:
+        await manager.start_workflow("canonical", "flow")
+        await wait_for(ready, TIMEOUT)
+        await manager.register_alias("direct", "canonical")
+        cancellation = asyncio.create_task(manager.cancel_workflow("scoped"))
+        try:
+            await wait_for(entered_cleanup, TIMEOUT)
+            assert not cancellation.done()
+            release_cleanup.set()
+            await asyncio.wait_for(asyncio.shield(cancellation), TIMEOUT)
+            assert cleaned.is_set()
+            for route in ("canonical", "scoped", "direct"):
+                assert not manager.has_workflow(route)
+                with pytest.raises(ValueError):
+                    manager.resource_stream(route, [None])
+            assert await memory_storage.items() == []
+            # Direct aliases cannot outlive their target, even without a scope.
+            with pytest.raises(ValueError):
+                await manager.register_alias("orphan", "canonical")
+            assert not manager.has_workflow("orphan")
+            await manager.deregister_alias("direct")
+        finally:
+            release_cleanup.set()
+            await asyncio.wait_for(asyncio.gather(cancellation, return_exceptions=True), TIMEOUT)

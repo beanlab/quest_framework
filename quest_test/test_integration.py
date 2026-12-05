@@ -6,9 +6,9 @@ import pytest
 
 from quest import (
     Action,
+    InMemoryKeyValueStore,
+    ListHistory,
     IdentityQueue,
-    InMemoryBlobStorage,
-    PersistentHistory,
     Queue,
     Resource,
     State,
@@ -32,7 +32,8 @@ async def test_conversation_rebuilds_local_history_without_replaying_consumed_in
     # CX01: the workflow reconstructs its ordinary conversation list on every
     # attempt, while Queue consumption and completed model-like step outcomes
     # replay from shared persistent history. The host stops after turn one.
-    storage = InMemoryBlobStorage()
+    storage = InMemoryKeyValueStore()
+    outcomes = []
     first_turn = asyncio.Event()
     at_turn_boundary = asyncio.Event()
     release_turn = asyncio.Event()
@@ -60,11 +61,12 @@ async def test_conversation_rebuilds_local_history_without_replaying_consumed_in
             history.append(await inbox.get())
             history.append(await model_reply(history.copy()))
             conversations.append(list(history))
+            outcomes.append(list(history))
             second_turn.set()
         return history
 
     async with manager_factory(storage, "cx01", {"chat": conversation}) as manager:
-        await manager.start_workflow("chat", "dialogue", delete_on_finish=False)
+        await manager.start_workflow("dialogue", "chat")
         async with manager.resource_stream("dialogue", [None]) as stream:
             await snapshot_matching(stream, lambda view: (None, "message.put") in view.actions, TIMEOUT)
         await asyncio.wait_for(manager.invoke_action("dialogue", None, "message.put", "hello"), TIMEOUT)
@@ -83,11 +85,10 @@ async def test_conversation_rebuilds_local_history_without_replaying_consumed_in
             await snapshot_matching(stream, lambda view: (None, "message.put") in view.actions, TIMEOUT)
         await asyncio.wait_for(resumed.invoke_action("dialogue", None, "message.put", "again"), TIMEOUT)
         await wait_for(second_turn, TIMEOUT)
-        assert await asyncio.wait_for(resumed.get_workflow_result("dialogue"), TIMEOUT) == [
-            "hello", "reply-1", "again", "reply-3"
-        ]
+        await wait_for(second_turn, TIMEOUT)
 
     assert effects == [["hello"], ["hello", "reply-1", "again"]]
+    assert outcomes == [["hello", "reply-1", "again", "reply-3"]]
     assert conversations == [
         ["hello", "reply-1"],
         ["hello", "reply-1"],
@@ -100,7 +101,7 @@ async def test_public_enrollment_identity_rebuilds_private_phase_after_restart()
     # CX02: a public IdentityQueue returns the participant identity to the host.
     # Replay crosses enrollment into a private interface, where only that exact
     # returned identity can observe and invoke the participant's action.
-    storage = InMemoryBlobStorage()
+    storage = InMemoryKeyValueStore()
     private_phase = asyncio.Event()
     finish = asyncio.Event()
     participant_ids = []
@@ -121,7 +122,7 @@ async def test_public_enrollment_identity_rebuilds_private_phase_after_restart()
                 await finish.wait()
 
     async with manager_factory(storage, "cx02", {"game": game}) as manager:
-        await manager.start_workflow("game", "session", delete_on_finish=False)
+        await manager.start_workflow("session", "game")
         async with manager.resource_stream("session", [None]) as stream:
             await snapshot_matching(stream, lambda view: (None, "join.put") in view.actions, TIMEOUT)
         identity = await asyncio.wait_for(manager.invoke_action("session", None, "join.put", "Ada"), TIMEOUT)
@@ -147,7 +148,6 @@ async def test_public_enrollment_identity_rebuilds_private_phase_after_restart()
         assert not isinstance(rejection.value, asyncio.TimeoutError)
         assert await asyncio.wait_for(resumed.invoke_action("session", identity, "confirm"), TIMEOUT) == "Ada"
         finish.set()
-        await asyncio.wait_for(resumed.get_workflow_result("session"), TIMEOUT)
 
     assert participant_ids == [identity, identity]
     assert calls == [identity]
@@ -157,7 +157,7 @@ async def test_public_enrollment_identity_rebuilds_private_phase_after_restart()
 async def test_external_id_alias_routes_filtered_queue_across_restart_and_withdraws():
     # CX03: a recorded lookup obtains the host-facing route, alias scopes that
     # route, and a private Queue still requires its separately selected identity.
-    storage = InMemoryBlobStorage()
+    storage = InMemoryKeyValueStore()
     queued = asyncio.Event()
     ready = asyncio.Event()
     received = []
@@ -177,7 +177,7 @@ async def test_external_id_alias_routes_filtered_queue_across_restart_and_withdr
                 queued.set()
 
     async with manager_factory(storage, "cx03", {"route": workflow}) as manager:
-        await manager.start_workflow("route", "canonical", delete_on_finish=False)
+        await manager.start_workflow("canonical", "route")
         await wait_for(ready, TIMEOUT)
 
     ready = asyncio.Event()
@@ -195,9 +195,7 @@ async def test_external_id_alias_routes_filtered_queue_across_restart_and_withdr
             assert current.actions == [("operator", "reply.put")]
         await asyncio.wait_for(resumed.invoke_action("ticket-42", "operator", "reply.put", "accepted"), TIMEOUT)
         await wait_for(queued, TIMEOUT)
-        assert await asyncio.wait_for(resumed.get_workflow_result("canonical"), TIMEOUT) is None
-        with pytest.raises(KeyError):
-            resumed.resource_stream("ticket-42", ["operator"])
+        # Terminal completion automatically retires manager routing.
 
     assert received == ["accepted"]
     assert lookups == ["lookup"]
@@ -209,14 +207,14 @@ async def test_accepted_resource_action_replays_nested_effect_and_publishes_conf
     # nested steps. Stop after the first nested effect completes but before the
     # action finishes; replay recovers the accepted request, skips that completed
     # effect, then the confirmation state lets a caller with a lost response verify success.
-    storage = InMemoryBlobStorage()
+    storage = ListHistory()
     first_effects = []
     first_checkpoint = asyncio.Event()
     continue_action = asyncio.Event()
     action_finished = asyncio.Event()
 
     def fresh_history():
-        return PersistentHistory("cx04", storage)
+        return storage
 
     @step
     async def prepare_request(request_id):

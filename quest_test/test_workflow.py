@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from quest import ListHistory, Action, InMemoryBlobStorage, PersistentHistory, State, Workflow, step
+from quest import ListHistory, Action, State, Workflow, step
 from testing_utils import Gate, next_snapshot, snapshot_matching, wait_for, wait_for_gate
 
 
@@ -73,7 +73,7 @@ async def test_workflow_suspend_and_reopen_shared_memory_history():
     # Scenario WF03: a completed step's effect survives clean suspension, while
     # workflow-local values are rebuilt with fresh resources over shared in-memory
     # storage. This verifies replay, not JSON serialization or disk durability.
-    storage, effects, reconstructed = InMemoryBlobStorage(), [], []
+    storage, effects, reconstructed = ListHistory(), [], []
     gate = Gate()
 
     @step
@@ -88,7 +88,7 @@ async def test_workflow_suspend_and_reopen_shared_memory_history():
         return {"local": local, "suffix": suffix}
 
     def fresh_history():
-        return PersistentHistory("wf-reopen", storage)
+        return storage
 
     async with Workflow("wf-reopen", workflow, "prefix", suffix=None, storage=fresh_history()):
         await wait_for_gate(gate)
@@ -108,7 +108,7 @@ async def test_workflow_multiple_recoveries_do_not_repeat_completed_effects():
     # attempt creates fresh workflow/history objects and gates over shared
     # in-memory storage; completed effects replay without re-execution while
     # local reconstruction runs once per attempt. This is not disk recovery.
-    storage, effects, visited = InMemoryBlobStorage(), [], []
+    storage, effects, visited = ListHistory(), [], []
     gates = {"one": Gate(), "two": Gate()}
 
     @step
@@ -125,7 +125,7 @@ async def test_workflow_multiple_recoveries_do_not_repeat_completed_effects():
         assert await effect("third") == "third"
 
     def fresh_history():
-        return PersistentHistory("wf-recoveries", storage)
+        return storage
 
     # Attempt 1 completes the first effect and is suspended at checkpoint one.
     async with Workflow("wf-recoveries", workflow, storage=fresh_history()):

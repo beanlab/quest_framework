@@ -1,4 +1,4 @@
-"""Real SQLite checks for atomic history mutations and cache consistency."""
+"""Focused real SQLite checks for storage-specific history behavior."""
 import pytest
 import pytest_asyncio
 
@@ -17,8 +17,8 @@ async def sql_engine(tmp_path):
 
 @pytest.mark.asyncio
 async def test_sql_atomic_mixed_mutation_and_cache_consistency(sql_engine):
-    # A rejected append must leave removals unapplied in both cache and storage;
-    # retrying must preserve surviving records and append new ones in order.
+    # Scenario SQL01: a rejected append leaves removals unapplied in cache and
+    # storage; a later committed mixed update preserves surviving rows in order.
     from sqlalchemy.exc import IntegrityError
     from quest.extras.sql import SQLHistory
     history = SQLHistory('main', sql_engine)
@@ -44,3 +44,50 @@ async def test_sql_atomic_mixed_mutation_and_cache_consistency(sql_engine):
     await reopened.clear()
     await history.load()
     assert history.snapshot() == ()
+
+
+@pytest.mark.asyncio
+async def test_sql_namespaces_and_ordinal_gaps_survive_reload(sql_engine):
+    # Scenario SQL02: opaque keyed updates in one SQL namespace preserve order
+    # across gaps and reload, without affecting another namespace.
+    from quest.extras.sql import SQLHistory
+    history = SQLHistory('../opaque/☃', sql_engine)
+    other = SQLHistory('../other/☃', sql_engine)
+    await history.load()
+    await other.load()
+    rows = await history.apply(append=('zero', 'one', 'two', 'three'))
+    await history.apply(remove=(rows[1].key, rows[3].key))
+    await other.apply(append=('isolated',))
+
+    reopened = SQLHistory('../opaque/☃', sql_engine)
+    await reopened.load()
+    assert tuple(record.value for record in reopened.snapshot()) == ('zero', 'two')
+    later = await reopened.apply(append=('four',))
+    assert tuple(record.value for record in later) == ('four',)
+    await history.load()
+    assert tuple(record.value for record in history.snapshot()) == ('zero', 'two', 'four')
+    await other.load()
+    assert tuple(record.value for record in other.snapshot()) == ('isolated',)
+
+
+@pytest.mark.asyncio
+async def test_sql_history_reopens_real_workflow_without_repeating_effect(sql_engine):
+    # Scenario SQL03: a completed workflow reloads from durable SQL history and
+    # returns its recorded result without repeating its external step effect.
+    from quest import Workflow, step
+    from quest.extras.sql import SQLHistory
+    effects = []
+
+    @step
+    async def persist():
+        effects.append('persisted')
+        return {'receipt': 'sql-17'}
+
+    async def workflow():
+        return await persist()
+
+    async with Workflow('sql-replay', workflow, storage=SQLHistory('sql-replay', sql_engine)) as first:
+        assert await first == {'receipt': 'sql-17'}
+    async with Workflow('sql-replay', workflow, storage=SQLHistory('sql-replay', sql_engine)) as reopened:
+        assert await reopened == {'receipt': 'sql-17'}
+    assert effects == ['persisted']

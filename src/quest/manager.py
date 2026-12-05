@@ -9,6 +9,7 @@ from .core.serializer import StepSerializer
 from .core.suspension import is_suspension
 from .core.workflow import Workflow
 from .logs import quest_logger
+from .persistence import KeyValueStore
 
 
 class WorkflowNotFound(Exception):
@@ -47,7 +48,7 @@ class WorkflowManager:
             self,
             create_workflow: WorkflowFactory,
             create_history: HistoryFactory,
-            persistent_kv_store,
+            persistent_kv_store: KeyValueStore,
             serializer: StepSerializer = None
     ):
         self._create_workflow = create_workflow
@@ -55,11 +56,14 @@ class WorkflowManager:
         self._serializer = serializer
         self._workflow_data = persistent_kv_store
         self._entries: dict[str, _ManagedWorkflow] = {}
+        # Aliases are runtime routes reconstructed by workflow alias scopes,
+        # not independent durable registrations or resource identities.
+        self._aliases: dict[str, str] = {}
         self._lock = asyncio.Lock()
         self._closing = False
 
     async def __aenter__(self):
-        for workflow_id, (workflow_type, args, kwargs) in list(self._workflow_data.items()):
+        for workflow_id, (workflow_type, args, kwargs) in await self._workflow_data.items():
             if workflow_type is None:
                 # This workflow was canceled (indicated by None), and thus should not be restarted
                 await self._create_history(workflow_id).clear()
@@ -133,6 +137,9 @@ class WorkflowManager:
             await entry.history.clear()
             await self._workflow_data.remove(workflow_id)
             self._entries.pop(workflow_id, None)
+            for name in tuple(self._aliases):
+                if self._aliases[name] == workflow_id:
+                    del self._aliases[name]
 
     async def _monitor_workflow(self, workflow_id: str, entry: _ManagedWorkflow):
         try:
@@ -154,32 +161,47 @@ class WorkflowManager:
         async with self._lock:
             if self._closing:
                 raise RuntimeError('WorkflowManager is shutting down')
-            if workflow_id in self._entries or workflow_id in self._workflow_data:
+            if self.has_workflow(workflow_id) or await self._workflow_data.has_key(workflow_id):
                 raise ValueError(f'{workflow_id} already in use')
             # Commit registration before execution becomes visible.
             await self._record_workflow_start(workflow_id, workflow_type, args, kwargs)
             await self._start_workflow(workflow_id, workflow_type, args, kwargs)
 
+    async def register_alias(self, alias: str, workflow_id: str):
+        """Expose an active workflow under a unique, temporary alternate ID."""
+        async with self._lock:
+            if self.has_workflow(alias) or await self._workflow_data.has_key(alias):
+                raise DuplicateAliasException(f'Alias "{alias}" already exists')
+            if workflow_id not in self._entries:
+                raise ValueError(f'Unrecognized workflow {workflow_id}')
+            self._aliases[alias] = workflow_id
+
+    async def deregister_alias(self, alias: str):
+        """Withdraw a runtime alias; repeated withdrawal is harmless."""
+        async with self._lock:
+            self._aliases.pop(alias, None)
+
     def invoke_action(self, workflow_id: str, identity: IDENTITY, name: str, *args, **kwargs):
-        entry = self._entries.get(workflow_id)
+        entry = self._entries.get(self._aliases.get(workflow_id, workflow_id))
         if entry is None:
             raise ValueError(f'Unrecognized workflow {workflow_id}')
         return entry.workflow.invoke_action(identity, name, *args, **kwargs)
 
     def resource_stream(self, workflow_id: str, identitites: list[str]):
-        entry = self._entries.get(workflow_id)
+        entry = self._entries.get(self._aliases.get(workflow_id, workflow_id))
         if entry is None:
             raise ValueError(f'Unrecognized workflow {workflow_id}')
         return entry.workflow.resource_stream(identitites)
 
     def has_workflow(self, workflow_id: str):
-        return workflow_id in self._entries
+        return self._aliases.get(workflow_id, workflow_id) in self._entries
 
     async def cancel_workflow(self, workflow_id: str):
         async with self._lock:
+            workflow_id = self._aliases.get(workflow_id, workflow_id)
             entry = self._entries.get(workflow_id)
             if entry is None:
-                if workflow_id not in self._workflow_data:
+                if not await self._workflow_data.has_key(workflow_id):
                     raise ValueError(f'Unrecognized workflow {workflow_id}')
                 raise ValueError(f'Workflow {workflow_id} has no running instance')
             # Persist cancellation before suspension can let user code resume.

@@ -2,21 +2,33 @@
 
 import asyncio
 
-from quest import InMemoryBlobStorage, NoOpSerializer, PersistentHistory, WorkflowManager
+from quest import InMemoryKeyValueStore, ListHistory, NoOpSerializer, WorkflowManager
 
 
-def in_memory_manager(storage, namespace, workflows):
-    """Build a manager whose history factory shares the supplied memory store."""
+_manager_histories = {}
+
+
+class MemoryHistories:
+    """Retain official ListHistory instances across in-process manager rebuilds."""
+
+    def __init__(self):
+        self._histories = {}
+
+    def __call__(self, workflow_id):
+        return self._histories.setdefault(workflow_id, ListHistory())
+
+
+def in_memory_manager(storage, namespace, workflows, histories=None):
+    """Build a current-API manager with official in-memory persistence."""
     if storage is None:
-        storage = InMemoryBlobStorage()
-
-    def create_history(workflow_id):
-        return PersistentHistory(workflow_id, storage)
+        storage = InMemoryKeyValueStore()
+    if histories is None:
+        histories = _manager_histories.setdefault((storage, namespace), MemoryHistories())
 
     def create_workflow(workflow_type):
         return workflows[workflow_type]
 
-    return WorkflowManager(namespace, storage, create_history, create_workflow, NoOpSerializer())
+    return WorkflowManager(create_workflow, histories, storage, NoOpSerializer())
 
 
 class Gate:
@@ -53,10 +65,7 @@ async def next_snapshot(stream, deadline=None, *, timeout=2):
 
 
 async def snapshot_matching(stream, predicate, timeout=2):
-    """Consume coalescing current-view snapshots until a predicate matches.
-
-    The timeout covers the entire search, not each individual stream read.
-    """
+    """Consume coalescing snapshots until a predicate matches."""
     deadline = asyncio.get_running_loop().time() + timeout
     last_snapshot = None
     while True:

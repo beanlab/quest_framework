@@ -1,11 +1,11 @@
-"""Backend-neutral history implementations and legacy manager blob storage."""
+"""Backend-neutral history and key/value storage implementations."""
 import asyncio
 import copy
 import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Protocol, Union
+from typing import Protocol
 from uuid import uuid4
 
 from .core.history import History, HistoryRecord
@@ -47,52 +47,7 @@ class ListHistory[T](History[T]):
 # error classification, suspension and recovery policy need further design.
 
 
-Blob = Union[dict, list, str, int, bool, float, None]
-
-
-class BlobStorage(Protocol):
-    """Deprecated; removed after the WorkflowManager refactor. Use History instead."""
-
-    def write_blob(self, key: str, blob: Blob): ...
-
-    def read_blob(self, key: str) -> Blob: ...
-
-    def has_blob(self, key: str) -> bool: ...
-
-    def delete_blob(self, key: str): ...
-
-
-class PersistentHistory[T](ListHistory[T]):
-    """Deprecated; removed after the WorkflowManager refactor.
-
-    Use ListHistory, FileSystemHistory, or quest.extras.sql.SQLHistory instead.
-    Stores one keyed JSON-compatible document in a BlobStorage.
-    Atomicity depends on the storage's single-blob replacement guarantee. The
-    filesystem implementation below provides it. Existing manager factories can
-    continue sharing their blob storage without changing manager lifecycle.
-    """
-
-    def __init__(self, namespace: str, storage: BlobStorage):
-        super().__init__()
-        self._namespace = namespace
-        self._storage = storage
-
-    async def load(self) -> None:
-        def read_records():
-            if not self._storage.has_blob(self._namespace):
-                return ()
-            document = self._storage.read_blob(self._namespace)
-            return tuple(HistoryRecord(item['key'], item['value']) for item in document)
-
-        async with self._lock:
-            self._records = await asyncio.to_thread(read_records)
-
-    async def _commit(self, records):
-        document = [{'key': record.key, 'value': record.value} for record in records]
-        await asyncio.to_thread(self._storage.write_blob, self._namespace, document)
-
-
-def _write_atomic_json(destination: Path, document: object) -> None:
+def _write_atomic_json_to_file(destination: Path, document: object) -> None:
     """Replace a JSON file durably, cleaning up any unfinished temporary file."""
     root = destination.parent
     root.mkdir(parents=True, exist_ok=True)
@@ -136,46 +91,158 @@ class FileSystemHistory[T](ListHistory[T]):
 
     async def _commit(self, records):
         document = [{'key': record.key, 'value': record.value} for record in records]
-        await asyncio.to_thread(_write_atomic_json, self._file, document)
+        await asyncio.to_thread(_write_atomic_json_to_file, self._file, document)
 
 
-class LocalFileSystemBlobStorage(BlobStorage):
-    """Deprecated; removed after the WorkflowManager refactor. Use FileSystemHistory."""
+type JSONValue = dict[str, JSONValue] | list[JSONValue] | tuple[JSONValue, ...] | str | int | float | bool | None
+
+
+class KeyValueStore(Protocol):
+    """Async storage with atomic per-key mutations and snapshot enumeration.
+
+    Keys are strings, treated as opaque identifiers rather than paths. Values
+    are JSON-compatible: string-keyed dictionaries, lists, strings, integers,
+    finite floats, booleans, and None, nested without cycles. Callers serialize
+    application-specific types before storing them; stores do not serialize
+    arbitrary Python objects. These supported types are the same for all
+    backends, including memory stores.
+
+    Operations serialize concurrent access through the same instance. Callers
+    must ensure exclusive ownership across instances/processes; no distributed
+    coordination is promised. Construction performs no storage I/O, and callers
+    need not explicitly load the store before using it.
+
+    Successful mutations are committed before returning (memory stores retain
+    them only in memory). Storage errors propagate; a failed or cancelled call
+    does not guarantee that its mutation was rolled back. Callers must not treat
+    such a call as a successful persistence boundary.
+    """
+
+    async def put(self, key: str, value: JSONValue) -> None:
+        """Atomically insert or replace a key's value, returning after commit.
+
+        Later mutation of the supplied value must not change the stored value.
+        """
+        ...
+
+    async def remove(self, key: str) -> None:
+        """Delete a key, returning after commit; an absent key is harmless.
+
+        Repeating deletion is safe, including when retrying interrupted cleanup.
+        """
+        ...
+
+    async def has_key(self, key: str) -> bool:
+        """Return whether a key exists, including all previously committed writes.
+
+        Perform any required loading internally. This check does not reserve the
+        key; callers must serialize check-then-write sequences themselves.
+        """
+        ...
+
+    async def items(self) -> list[tuple[str, JSONValue]]:
+        """Return a detached snapshot of all key/value pairs; order is unspecified.
+
+        Include all writes committed before this call. Later store changes must
+        not alter the snapshot, and modifying returned values must not change
+        storage. Enumeration performs any required loading itself.
+        """
+        ...
+
+
+class InMemoryKeyValueStore(KeyValueStore):
+    """Instance-owned, detached JSON-compatible values; no persistent storage."""
+
+    def __init__(self):
+        self._data: dict[str, JSONValue] = {}
+        self._lock = asyncio.Lock()
+
+    async def put(self, key: str, value: JSONValue) -> None:
+        async with self._lock:
+            self._data[key] = copy.deepcopy(value)
+
+    async def remove(self, key: str) -> None:
+        async with self._lock:
+            self._data.pop(key, None)
+
+    async def has_key(self, key: str) -> bool:
+        async with self._lock:
+            return key in self._data
+
+    async def items(self) -> list[tuple[str, JSONValue]]:
+        async with self._lock:
+            return copy.deepcopy(list(self._data.items()))
+
+
+class FileSystemKeyValueStore(KeyValueStore):
+    """One atomically replaced JSON file per key in a store-owned directory.
+
+    Construction performs no I/O; all operations offload filesystem access.
+    The root must not be shared with histories or other stores. A fresh instance
+    can read or remove existing keys without an explicit load operation.
+    """
 
     def __init__(self, root_folder: Path):
         self._root = Path(root_folder)
+        self._lock = asyncio.Lock()
 
-    def _get_file(self, key: str) -> Path:
-        # Treat namespaces as opaque, not paths.
+    def _file(self, key: str) -> Path:
         return self._root / (key.encode('utf-8').hex() + '.json')
 
-    def write_blob(self, key: str, blob: Blob):
-        _write_atomic_json(self._get_file(key), blob)
+    async def _run_io(self, operation, *args):
+        async with self._lock:
+            pending = asyncio.create_task(asyncio.to_thread(operation, *args))
+            cancellation = None
+            # Cancellation cannot stop a worker thread. Keep the lock until it
+            # finishes so a subsequent operation cannot race an unfinished write.
+            while not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError as error:
+                    cancellation = error
+                except Exception:
+                    break
+            if cancellation is not None:
+                # Observe any worker failure even when cancellation takes priority.
+                if not pending.cancelled():
+                    pending.exception()
+                raise cancellation
+            return pending.result()
 
-    def read_blob(self, key: str) -> Blob:
-        return json.loads(self._get_file(key).read_text())
+    async def put(self, key: str, value: JSONValue) -> None:
+        await self._run_io(_write_atomic_json_to_file, self._file(key), copy.deepcopy(value))
 
-    def has_blob(self, key: str) -> bool:
-        return self._get_file(key).exists()
+    async def remove(self, key: str) -> None:
+        def delete():
+            try:
+                self._file(key).unlink()
+            except FileNotFoundError:
+                pass
+            # Sync even an already-absent key so retrying a failed directory
+            # sync completes the original deletion's durability boundary.
+            try:
+                directory = os.open(self._root, os.O_RDONLY)
+            except FileNotFoundError:
+                return
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
 
-    def delete_blob(self, key: str):
-        self._get_file(key).unlink()
+        await self._run_io(delete)
 
+    async def has_key(self, key: str) -> bool:
+        return await self._run_io(self._file(key).exists)
 
-class InMemoryBlobStorage(BlobStorage):
-    """Deprecated; removed after the WorkflowManager refactor. Use ListHistory."""
+    async def items(self) -> list[tuple[str, JSONValue]]:
+        def read_items():
+            try:
+                files = list(self._root.iterdir())
+            except FileNotFoundError:
+                return []
+            return [
+                (bytes.fromhex(file.name[:-5]).decode('utf-8'), json.loads(file.read_text()))
+                for file in files if file.name.endswith('.json')
+            ]
 
-    def __init__(self):
-        self._data = {}
-
-    def write_blob(self, key: str, blob: Blob):
-        self._data[key] = copy.deepcopy(blob)
-
-    def read_blob(self, key: str) -> Blob:
-        return copy.deepcopy(self._data[key])
-
-    def has_blob(self, key: str) -> bool:
-        return key in self._data
-
-    def delete_blob(self, key: str):
-        del self._data[key]
+        return await self._run_io(read_items)

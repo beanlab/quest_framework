@@ -1,5 +1,46 @@
 # Quest persistence refactor: plan and session handoff
 
+## Latest update: KV implementations, test migration, and aliases
+
+This update supersedes older statements below that the KV protocol/backends and
+root-level test migration are wholly unfinished. Other deferred work remains.
+
+- `persistence.py` now defines the async `KeyValueStore` protocol with string
+  keys, JSON-compatible values, committed `put`/`remove`, async `has_key`, and
+  detached `items` snapshots. `InMemoryKeyValueStore` and
+  `FileSystemKeyValueStore(root_folder)` are implemented and publicly exported.
+  Filesystem KV uses one atomically replaced JSON file per opaque key; store
+  directories must be distinct from history directories. SQL KV is not delivered.
+- The author removed legacy blob/PersistentHistory implementations; their stale
+  public exports and active root-level test references have now been removed.
+  Demos and optional adapters have not been migrated by this test-refresh task.
+- General tests now use official in-memory persistence. Filesystem and SQLite
+  have targeted backend-specific tests, including durable workflow replay. Broad
+  backend multiplication of general history/terminal tests was removed at the
+  author's request. PostgreSQL was not exercised by the refreshed suite.
+- Manager tests use the current constructor, ID-first start arguments, automatic
+  success/failure cleanup, and cancellation; manager result-retention and separate
+  delete API tests are removed. Host coordination replaces manager result lookup.
+  Narrow coordination/fault adapters wrap real persistence/execution where needed.
+- The filesystem abrupt-process manager discovery test now passes against the
+  new manager and concrete KV/history stores. This verifies that scenario, not
+  interrupted cancellation/cleanup or all unknown-commit cases.
+- Alias support is explicitly retained. WorkflowManager again supports runtime
+  registration/withdrawal and alias routing for actions, streams, presence checks,
+  and cancellation. Aliases reconstruct through workflow scopes rather than a
+  second durable registry. Aliases cannot shadow canonical IDs or other aliases;
+  starts cannot shadow aliases. Cleanup retires any remaining target aliases.
+  `DuplicateAliasException` is exported. Tests preserve routing, withdrawal,
+  collision, restart, and identity separation, and cover cancellation via alias.
+- Latest validation: `poetry run pytest -q -o log_cli=false quest_test/test_*.py`:
+  **135 passed, 2 warnings**. No v3 tests were inspected or run. Async cleanup /
+  GeneratorExit warnings and unobserved-future diagnostics remain unresolved.
+  Log: `.agents/scratch/test-refresh-with-alias.log` (scratch, not durable evidence).
+
+Still outstanding: SQL manager KV, manager argument serialization through the
+application serializer, demo/optional-adapter migration, durable interrupted
+cancellation/cleanup validation, and the other core/failure-policy work below.
+
 ## 1. Purpose and status
 
 Refactor ledger persistence and WorkflowManager persistence so Quest supports memory, JSON/filesystem, SQLite, and PostgreSQL without introducing SQL-specific logic into execution core. Preserve faithful replay, record-before-act, and best-effort external-effect semantics.

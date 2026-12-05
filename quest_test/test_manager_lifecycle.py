@@ -5,33 +5,39 @@ from contextlib import asynccontextmanager
 
 import pytest
 
-from quest import ListHistory, NoOpSerializer, WorkflowManager
+from quest import InMemoryKeyValueStore, ListHistory, NoOpSerializer, WorkflowManager
 
 
-class MemoryKV:
-    """A test-host registry; it does not model durable KV or crash recovery."""
+class CoordinatedKV:
+    """Narrow coordination adapter around Quest's official memory store."""
 
     def __init__(self, values=None):
-        self.values = dict(values or {})
+        self.store = InMemoryKeyValueStore()
+        self.initial = dict(values or {})
         self.put_started = None
         self.put_release = None
         self.removed = {}
 
-    def items(self):
-        return list(self.values.items())
+    async def initialize(self):
+        for key, value in self.initial.items():
+            await self.store.put(key, value)
+        self.initial.clear()
 
-    def __contains__(self, key):
-        return key in self.values
+    async def items(self):
+        return await self.store.items()
+
+    async def has_key(self, key):
+        return await self.store.has_key(key)
 
     async def put(self, key, value):
         if self.put_started is not None:
             self.put_started.set()
         if self.put_release is not None:
             await self.put_release.wait()
-        self.values[key] = value
+        await self.store.put(key, value)
 
     async def remove(self, key):
-        self.values.pop(key, None)
+        await self.store.remove(key)
         if key in self.removed:
             self.removed[key].set()
 
@@ -53,6 +59,7 @@ class Histories:
 
 @asynccontextmanager
 async def manager(kv, histories, workflows):
+    await kv.initialize()
     instance = WorkflowManager(
         lambda workflow_type: workflows[workflow_type], histories, kv, NoOpSerializer()
     )
@@ -64,7 +71,7 @@ async def manager(kv, histories, workflows):
 async def test_success_and_failure_automatically_remove_registration_and_history():
     # Scenario: successful and failed workflows are cleaned up by their manager
     # monitors; this checks in-process lifecycle behavior, not durable storage.
-    kv, histories = MemoryKV(), Histories()
+    kv, histories = CoordinatedKV(), Histories()
     done = {key: asyncio.Event() for key in ("success", "failure")}
     executions = []
 
@@ -86,8 +93,8 @@ async def test_success_and_failure_automatically_remove_registration_and_history
         await asyncio.wait_for(
             asyncio.gather(kv.removal_event("ok").wait(), kv.removal_event("bad").wait()), 3
         )
-        assert "ok" not in kv
-        assert "bad" not in kv
+        assert not await kv.has_key("ok")
+        assert not await kv.has_key("bad")
         assert histories.values["ok"].snapshot() == ()
         assert histories.values["bad"].snapshot() == ()
 
@@ -103,7 +110,7 @@ async def test_success_and_failure_automatically_remove_registration_and_history
 async def test_cancel_waits_for_async_workflow_cleanup_and_clears_data():
     # Scenario: cancellation persists its tombstone before the workflow's
     # asynchronous finally block; the call returns only after that cleanup ends.
-    kv, histories = MemoryKV(), Histories()
+    kv, histories = CoordinatedKV(), Histories()
     started, entered_cleanup, release_cleanup, finished = (asyncio.Event() for _ in range(4))
 
     async def held_work():
@@ -122,12 +129,12 @@ async def test_cancel_waits_for_async_workflow_cleanup_and_clears_data():
             await asyncio.wait_for(started.wait(), 3)
             cancel = asyncio.create_task(mgr.cancel_workflow("cancel-me"))
             await asyncio.wait_for(entered_cleanup.wait(), 3)
-            assert kv.values["cancel-me"] == (None, None, None)
+            assert dict(await kv.items())["cancel-me"] == (None, None, None)
             assert not cancel.done()
             release_cleanup.set()
             await asyncio.wait_for(cancel, 3)
             assert finished.is_set()
-            assert "cancel-me" not in kv
+            assert not await kv.has_key("cancel-me")
             assert histories.values["cancel-me"].snapshot() == ()
         finally:
             # Never leave user cleanup or the spawned cancellation task blocked.
@@ -139,8 +146,8 @@ async def test_cancel_waits_for_async_workflow_cleanup_and_clears_data():
 @pytest.mark.asyncio
 async def test_suspension_preserves_registration_and_restart_resumes_work():
     # Scenario: graceful manager shutdown suspends unfinished execution; a new
-    # manager in this process reuses MemoryKV/ListHistory and replays its work.
-    kv, histories = MemoryKV(), Histories()
+    # manager in this process reuses InMemoryKeyValueStore/ListHistory and replays its work.
+    kv, histories = CoordinatedKV(), Histories()
     release, ready = asyncio.Event(), asyncio.Event()
     effects = []
 
@@ -153,14 +160,14 @@ async def test_suspension_preserves_registration_and_restart_resumes_work():
     async with manager(kv, histories, {"flow": resumable}) as first:
         await first.start_workflow("restart", "flow", "enter", suffix="ed")
         await asyncio.wait_for(ready.wait(), 3)
-    assert kv.values["restart"][0] == "flow"
+    assert dict(await kv.items())["restart"][0] == "flow"
 
     async with manager(kv, histories, {"flow": resumable}) as resumed:
         # Replay reruns ordinary workflow code, while retained ListHistory
         # supplies completed Quest outcomes; this is not crash recovery.
         release.set()
         await asyncio.wait_for(kv.removal_event("restart").wait(), 3)
-        assert "restart" not in kv
+        assert not await kv.has_key("restart")
         assert effects == ["entered", "entered"]
 
 
@@ -168,7 +175,7 @@ async def test_suspension_preserves_registration_and_restart_resumes_work():
 async def test_concurrent_duplicate_starts_serialize_registration_before_execution():
     # Scenario: a yielding in-process KV write exposes concurrent start races;
     # registration is serialized before either accepted workflow can execute.
-    kv, histories = MemoryKV(), Histories()
+    kv, histories = CoordinatedKV(), Histories()
     kv.put_started, kv.put_release = asyncio.Event(), asyncio.Event()
     executions = []
 
@@ -196,7 +203,7 @@ async def test_concurrent_duplicate_starts_serialize_registration_before_executi
                 await asyncio.wait_for(second, 3)
             await asyncio.wait_for(kv.removal_event("same").wait(), 3)
             assert executions == ["ran"]
-            assert "same" not in kv
+            assert not await kv.has_key("same")
         finally:
             # Release a blocked registration and observe both host-created tasks.
             kv.put_release.set()
@@ -209,7 +216,7 @@ async def test_concurrent_duplicate_starts_serialize_registration_before_executi
 async def test_startup_completes_tombstone_cleanup_before_returning():
     # Scenario: startup clears an in-process cancellation tombstone and its
     # ephemeral history before returning, without executing the old workflow.
-    kv = MemoryKV({"stale": (None, None, None)})
+    kv = CoordinatedKV({"stale": (None, None, None)})
     histories = Histories()
     await histories("stale").apply(append=("old",))
     executions = []
@@ -218,7 +225,7 @@ async def test_startup_completes_tombstone_cleanup_before_returning():
         executions.append("ran")
 
     async with manager(kv, histories, {"flow": should_not_run}):
-        assert "stale" not in kv
+        assert not await kv.has_key("stale")
         assert histories.values["stale"].snapshot() == ()
         assert executions == []
 
@@ -227,7 +234,7 @@ async def test_startup_completes_tombstone_cleanup_before_returning():
 async def test_shutdown_drains_all_monitors_when_one_cleanup_fails():
     # Scenario: a terminal monitor's injected history-cleanup error must not
     # prevent shutdown from waiting for another workflow's async-finally cleanup.
-    kv, histories = MemoryKV(), Histories()
+    kv, histories = CoordinatedKV(), Histories()
     reached = {key: asyncio.Event() for key in ("bad", "pending")}
     pending_gate = asyncio.Event()
     cleanup_failed = asyncio.Event()
@@ -290,8 +297,8 @@ async def test_shutdown_drains_all_monitors_when_one_cleanup_fails():
         shutdown = asyncio.create_task(mgr.__aexit__(None, None, None))
         await asyncio.wait_for(pending_cleanup_entered.wait(), 3)
         assert not shutdown.done(), "shutdown returned before pending workflow cleanup"
-        assert "pending" in kv
-        assert "bad" in kv  # failed cleanup preserves registration and reserves the ID
+        assert await kv.has_key("pending")
+        assert await kv.has_key("bad")  # failed cleanup preserves registration and reserves the ID
     finally:
         # Always open the finally-block gate before awaiting manager shutdown.
         release_pending_cleanup.set()

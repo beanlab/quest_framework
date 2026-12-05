@@ -1,14 +1,10 @@
 """Keyed history contract and real workflow recovery across supported backends."""
 import asyncio
-import os
-from uuid import uuid4
-
 import pytest
 import pytest_asyncio
 
 from quest import (
-    Action, FileSystemHistory, ListHistory, LocalFileSystemBlobStorage,
-    PersistentHistory, State, Workflow, step,
+    Action, FileSystemHistory, ListHistory, State, Workflow, step,
 )
 from testing_utils import Gate, wait_for_gate, snapshot_matching
 
@@ -40,14 +36,13 @@ async def test_filesystem_history_defers_io_and_caches_until_reload(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('legacy_first', [True, False], ids=['legacy-to-direct', 'direct-to-legacy'])
-async def test_filesystem_history_retains_legacy_document_compatibility(tmp_path, legacy_first):
-    # Scenario HI06: both public histories can reopen and update the same file,
-    # preserving opaque keys, JSON values and namespace encoding in either direction.
+async def test_filesystem_history_reopens_and_updates_namespace(tmp_path):
+    # Scenario HI06: fresh public histories reopen and update the same namespace,
+    # preserving opaque keys and JSON values without an explicit load on construction.
     namespace = '../shared/☃'
-    legacy = PersistentHistory(namespace, LocalFileSystemBlobStorage(tmp_path))
     direct = FileSystemHistory(namespace, tmp_path)
-    writer, reader = (legacy, direct) if legacy_first else (direct, legacy)
+    reader = direct
+    writer = FileSystemHistory(namespace, tmp_path)
     await writer.load()
     original = await writer.apply(append=({'unicode': 'café', 'items': [None, True, 2.5]},))
     await reader.load()
@@ -80,47 +75,41 @@ async def test_filesystem_history_failed_json_write_preserves_file_and_cleans_te
     assert reopened.snapshot() == committed
 
 
-@pytest_asyncio.fixture(params=['list', 'filesystem', 'sqlite', 'postgres'])
-async def histories(request, tmp_path):
-    namespace = 'history-test-' + uuid4().hex
-    engine = None
-    created = []
-    if request.param == 'list':
-        shared = {}
+@pytest.mark.asyncio
+async def test_filesystem_history_replays_real_workflow_without_repeating_effect(tmp_path):
+    # Scenario HI09: a workflow's completed step survives a fresh filesystem
+    # history instance and is replayed without repeating its durable side effect.
+    effects = []
 
-        def construct(name):
-            return shared.setdefault(name, ListHistory())
-    elif request.param == 'filesystem':
-        def construct(name):
-            return FileSystemHistory(name, tmp_path)
-    else:
-        pytest.importorskip('sqlalchemy')
-        if request.param == 'postgres':
-            url = os.environ.get('QUEST_TEST_POSTGRES_URL')
-            if not url:
-                pytest.skip('QUEST_TEST_POSTGRES_URL not configured')
-            pytest.importorskip('asyncpg')
-        else:
-            pytest.importorskip('aiosqlite')
-            url = f'sqlite+aiosqlite:///{tmp_path / "history.db"}'
-        from quest.extras.sql import SQLHistory, create_history_engine
-        engine = create_history_engine(url)
+    @step
+    async def persist():
+        effects.append('persisted')
+        return {'receipt': 'file-23'}
 
-        def construct(name):
-            return SQLHistory(name, engine)
+    async def workflow():
+        return await persist()
+
+    async with Workflow('filesystem-replay', workflow,
+                        storage=FileSystemHistory('filesystem-replay', tmp_path)) as first:
+        assert await first == {'receipt': 'file-23'}
+    async with Workflow('filesystem-replay', workflow,
+                        storage=FileSystemHistory('filesystem-replay', tmp_path)) as reopened:
+        assert await reopened == {'receipt': 'file-23'}
+    assert effects == ['persisted']
+
+
+@pytest_asyncio.fixture
+async def histories():
+    # General history correctness runs against the official in-memory history.
+    # Backend-specific persistence/reload behavior is covered by focused tests.
+    shared = {}
 
     def fresh(suffix='main'):
-        history = construct(namespace + '-' + suffix)
-        created.append(history)
-        return history
+        return shared.setdefault(suffix, ListHistory())
 
     yield fresh
-    # Dispose only this test's histories, never shared schemas or other namespaces.
-    for history in created:
-        await history.load()
+    for history in shared.values():
         await history.clear()
-    if engine is not None:
-        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -155,8 +144,8 @@ async def test_history_keys_order_batches_and_reopen(histories):
 
 @pytest.mark.asyncio
 async def test_history_pruning_gaps_bulk_delete_and_empty_reload(histories):
-    # Scenario HI08: surviving high ordinals must precede later appends after
-    # reload; a pruning batch larger than SQLite's legacy bind limit stays atomic.
+    # Scenario HI08: pruning gaps and later appends preserve the in-memory history's
+    # committed order after reload, including a large batch of removals.
     history = histories()
     await history.load()
     original = await history.apply(append=tuple(range(1600)))

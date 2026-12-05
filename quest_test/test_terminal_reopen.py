@@ -1,53 +1,18 @@
 """Public Workflow outcomes retained after root completion or failure."""
 
 import asyncio
-import os
-from uuid import uuid4
-
 import pytest
 import pytest_asyncio
 
-from quest import Action, FileSystemHistory, ListHistory, Queue, Workflow, step, task
+from quest import Action, ListHistory, Queue, Workflow, step, task
 
 
-@pytest_asyncio.fixture(params=["list", "filesystem", "sqlite", "postgres"])
-async def terminal_histories(request, tmp_path):
-    """Create fresh public history objects over one retained backend."""
-    backend = request.param
-    namespace = "terminal-" + uuid4().hex
-    engine = None
-    if backend == "list":
-        shared = ListHistory()
-
-        def construct():
-            return shared
-    elif backend == "filesystem":
-        def construct():
-            return FileSystemHistory(namespace, tmp_path)
-    else:
-        pytest.importorskip("sqlalchemy")
-        if backend == "postgres":
-            url = os.environ.get("QUEST_TEST_POSTGRES_URL")
-            if not url:
-                pytest.skip("QUEST_TEST_POSTGRES_URL not configured")
-            pytest.importorskip("asyncpg")
-        else:
-            pytest.importorskip("aiosqlite")
-            url = f"sqlite+aiosqlite:///{tmp_path / 'terminal.db'}"
-        from quest.extras.sql import SQLHistory, create_history_engine
-
-        engine = create_history_engine(url)
-
-        def construct():
-            return SQLHistory(namespace, engine)
-
-    def fresh():
-        history = construct()
-        return history
-
-    yield fresh
-    if engine is not None:
-        await engine.dispose()
+@pytest_asyncio.fixture
+async def terminal_histories():
+    """Create retained official in-memory history for general outcome tests."""
+    shared = ListHistory()
+    yield lambda: shared
+    await shared.clear()
 
 
 @pytest.mark.asyncio

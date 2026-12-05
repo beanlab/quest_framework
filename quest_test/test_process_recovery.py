@@ -19,11 +19,11 @@ _WORKER = textwrap.dedent(r'''
     import json
     import sys
     from pathlib import Path
-    from quest import LocalFileSystemBlobStorage, PersistentHistory, Workflow, step
+    from quest import FileSystemHistory, Workflow, step
 
     root, app_root = Path(sys.argv[1]), Path(sys.argv[2])
     checkpoint, idempotent = sys.argv[3] == "checkpoint", sys.argv[4] == "safe"
-    storage = LocalFileSystemBlobStorage(root)
+    storage = root
 
     def read_json(path, default):
         return json.loads(path.read_text()) if path.exists() else default
@@ -70,7 +70,7 @@ _WORKER = textwrap.dedent(r'''
     async def main():
         async with Workflow(
             "bare-process-workflow", workflow, "same-argument",
-            storage=PersistentHistory("bare-process-history", storage),
+            storage=FileSystemHistory("bare-process-history", storage),
         ) as running:
             outcome = await asyncio.wait_for(running, 5)
         print("RESULT " + json.dumps(outcome), flush=True)

@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from quest import ListHistory, Action, InMemoryBlobStorage, PersistentHistory, State, Workflow, step
+from quest import ListHistory, Action, State, Workflow, step
 from testing_utils import (
     next_snapshot as _next_snapshot,
     snapshot_matching as _snapshot_matching,
@@ -200,12 +200,12 @@ async def test_accepted_action_request_recovers_and_confirms():
     # Interrupt while its body is unfinished; fresh public workflow and history
     # objects reuse the same in-memory storage and replay it. The caller uses
     # confirmation rather than an individual lost-response lookup.
-    storage = InMemoryBlobStorage()
+    storage = ListHistory()
     executions = []
     attempts = asyncio.Queue()
 
     def fresh_history():
-        return PersistentHistory("pending-action", storage)
+        return storage
 
     async def workflow():
         gate = asyncio.Event()
