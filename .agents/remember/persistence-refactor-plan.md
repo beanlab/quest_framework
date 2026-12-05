@@ -4,7 +4,9 @@
 
 Refactor ledger persistence and WorkflowManager persistence so Quest supports memory, JSON/filesystem, SQLite, and PostgreSQL without introducing SQL-specific logic into execution core. Preserve faithful replay, record-before-act, and best-effort external-effect semantics.
 
-**Current milestone:** the targeted History refactor, normal terminal-outcome replay, resource/external pruning, and suspension on append-write failures are implemented. Histories are retained after completion; completed user-function root steps replay their recorded outcome, while ordinary code outside recorded boundaries may reconstruct. Startup pruning removes completed step interiors and obsolete resource/external lifetimes. No automatic completion purge, single-record terminal compaction, or constant record-count target is intended. On an append failure, the affected workflow suspends with the cause carried through task cancellation; the host explicitly reopens it to reload history. This does not convert every direct History operation into suspension or establish a general cache invalidation/unknown-commit protocol. The manager still uses the deprecated blob prototype and its old lifecycle; broader core/action refactoring and manager APIs are not delivered.
+**Current milestone:** the targeted History refactor, normal terminal-outcome replay, resource/external pruning, and suspension on append-write failures are implemented. Histories are retained after completion; completed user-function root steps replay their recorded outcome, while ordinary code outside recorded boundaries may reconstruct. Startup pruning removes completed step interiors and obsolete resource/external lifetimes. No Historian-owned completion purge, single-record terminal compaction, or constant record-count target is intended; manager-owned automatic cleanup is implemented separately as described below. On an append failure, the affected workflow suspends with the cause carried through task cancellation; the host explicitly reopens it to reload history. This does not convert every direct History operation into suspension or establish a general cache invalidation/unknown-commit protocol. The new manager lifecycle is now implemented against an unspecified persistent-KV dependency, with six focused in-process tests passing. The old manager definition and result store have been removed. Concrete manager-store backends, caller migration, and disk/process recovery verification remain unfinished; the broader core/action refactor is not delivered.
+
+**Latest manager direction:** WorkflowManager owns the lifecycle of managed workflow data. Its intended public operations are `start_workflow`, `invoke_action`, and `cancel_workflow`. There is no retention option or manager-owned durable result/join facility: success and failure both trigger automatic cleanup of registration and history. Workflow authors own outcome communication/persistence. Suspension/outage preserves unfinished work for restart. `cancel_workflow` stops execution, awaits cleanup, and deletes managed data. The current implementation uses persisted tombstones plus an async monitor, not an internal cancellation workflow. These decisions supersede earlier retention-by-default and application-owned purge policies for managed workflows; direct Workflow users still own their data lifecycle.
 
 This plan consolidates the author interview and subsequent decisions, including decisions that superseded early suggestions. It is a handoff and implementation roadmap, **not authorization to implement every phase without further discussion**. Work with the author on one bounded slice at a time.
 
@@ -77,31 +79,34 @@ Contract:
 - Keys uniquely identify stored records, independently of logical step/task/resource IDs. Core carries wrappers/keys through replay and pruning; application payloads remain values. Storage keys must not enter Workflow/authoring APIs or application arguments/results. No reverse lookup or dict-to-hashable conversion is needed.
 - Apply atomically removes specified keys and appends new values. Surviving order and append input order are preserved; missing removal keys are harmless. It returns appended wrappers with assigned keys.
 - Apply returns only after commit and cache publication. Failed/uncertain updates must not be treated as a successful boundary; execution must stop and reload before reuse. Full framework enforcement of that policy remains unfinished.
-- `clear` remains provisionally. It is not needed by current execution paths: Ledger clears by removing snapshot keys through apply. Reevaluate after manager refactoring, rather than expanding it now.
+- `clear` is now used by WorkflowManager for terminal cleanup and startup tombstone recovery, including on freshly constructed histories. Ledger itself clears by removing snapshot keys through apply. Preserve manager deletion capability; verify retry-safe clearing and fresh-instance deletion across actual backends before considering an API replacement.
 - Use explicit `ListHistory`, not raw lists. The early raw-list compatibility-adapter proposal was superseded by the implementation instruction to migrate tests to the new class.
 - Keep payloads JSON-compatible; existing Quest serializers handle application-owned Python types. Do not add pickle.
 
-### 3.4 Manager membership and future lifecycle
+### 3.4 Manager purpose, API and data lifecycle
 
-These are agreed semantics, not the current implementation:
+These are agreed semantics. The lifecycle is implemented in the manager as described in section 4; actual durability remains dependent on unfinished manager-store backends and recovery validation:
 
-- Manager is **not a Workflow** and has no replay history that grows forever. It must forget removed workflows.
-- A registration means the workflow is still managed. It may be executing, suspended, completed, or cancelled. The word “active” in the interview means **registered**, not necessarily executing.
-- Completion retains the registration and history by default, allowing later join. Startup reopens registered histories; a completed root rehydrates its outcome without rerunning business work.
-- `join(workflow_id)` only joins registered workflows. It obtains the outcome through normal Workflow/replay, not a separate ledger-result reader or manager result store.
-- Cancelling/timing out a join waiter does not cancel workflow execution.
-- `cancel(workflow_id)` means permanent cancellation, including after restart. Persist intent before signalling; await actual task termination and async cleanup. Cooperative asyncio cancellation is assumed, not forcibly killing arbitrary Python code.
-- `suspend` means resumable interruption. Suspended work automatically resumes at manager startup. A public manual-suspend API is not settled; the recommendation has been to keep it internal initially.
+- The manager remembers and restarts workflows after suspension/outage, provides a convenient location to launch workflows and route communication, and lets applications cancel and clean up obsolete workflows.
+- The primary public operations are `start_workflow`, `invoke_action`, and `cancel_workflow`; the current manager also exposes `resource_stream` and `has_workflow`. `start_workflow(workflow_id, workflow_type, *args, **kwargs)` awaits registration and opening; `invoke_action` returns the workflow invocation task; `cancel_workflow(workflow_id)` awaits the monitor after persisting cancellation and signalling suspension. There is no separate `delete_workflow`: cancellation includes deletion. Receiving an invocation task is not a durable acceptance acknowledgment.
+- Manager is **not a Workflow** and must not accumulate an indefinitely growing replay history. It may use bounded, automatically cleaned-up internal workflows for durable orchestration.
+- `start_workflow` durably registers the workflow before execution. Registration contains the information needed to reconstruct its workflow type and arguments.
+- The manager encapsulates persistence and owns the complete lifecycle of managed workflow data. After success or failure, it automatically removes registration and history. There is no retention option, separate manager result store, or durable manager `join` facility in the current direction.
+- Workflow authors are responsible for communicating failures and other outcomes to relevant targets, or depositing results in application-owned persistent storage before termination. The manager is not in the outcome-communication business and does not retain failed workflows for diagnosis.
+- `cancel_workflow` permanently stops execution, awaits actual task termination and async cleanup, and removes registration and history. For an already-terminated workflow awaiting cleanup, it completes that cleanup. Cooperative asyncio cancellation is assumed, not forcibly killing arbitrary Python code.
+- Persist cancellation intent before signalling. Restart must finish cancellation/cleanup rather than resume unwanted business execution. Automatic post-termination cleanup must likewise survive interruption.
+- The implemented mechanism is a registration tombstone `(None, None, None)` plus an async monitor. Normal registrations hold `(workflow_type, args, kwargs)`. Cancellation writes a tombstone before signalling suspension; the monitor owns runtime cleanup. Cleanup writes a tombstone, clears history, then removes registration. Startup clears tombstoned histories before removing their registrations and never starts their business execution. Deletions must be retry-safe. Internal durable cancellation workflows were discussed but are not used; do not introduce them as an outstanding requirement. This ordering is implemented but has not yet been verified against abrupt interruption with real manager stores.
+- Suspension/outage is resumable interruption, not terminal completion. Preserve unfinished workflow data and automatically resume it at manager startup. A public manual-suspend API is not required initially.
 - Suspension must not append resource-withdrawal cleanup records; retain the committed path for reconstruction.
-- Removal is allowed only once execution has finished or been cancelled. Registration lifecycle/API semantics remain future work. Automatic history purge is not part of completion; the application author owns purge policy through persistence setup. Any manager-removal/history-purge coupling must be revisited rather than assumed, and applications own long-term archival.
-- Reject reuse of an existing ID, including a completed/cancelled retained workflow. Successful removal frees the ID.
+- Reject reuse of an existing ID while its registration/cleanup remains. Completed cleanup frees the ID. Coordinate deletion order and restart recovery so interruption cannot resurrect a target or attach stale history to a reused ID.
+- Direct `Workflow` users, unlike manager users, own their own history lifecycle. Historian must not automatically purge history on completion.
 - Preserve namespace isolation. Authentication and entitlement to present identities remain application responsibilities.
 
-### 3.5 Root outcome and retention
+### 3.5 Root outcome replay and lifecycle ownership
 
-Normal Workflow replay now retrieves the retained outcome of the user-function root step (structured result, `None`, or failure type/arguments) without rerunning its body. Histories remain after completion; startup step pruning continues, but completion does not clear history. Ordinary code outside recorded boundaries may reconstruct on replay.
+Normal Workflow replay now retrieves the retained outcome of the user-function root step (structured result, `None`, or failure type/arguments) without rerunning its body. At the Historian/Workflow layer, histories remain after completion; startup step pruning continues, but completion does not clear history. Ordinary code outside recorded boundaries may reconstruct on replay.
 
-There is no single-record terminal compaction and no constant-record-count goal. Do not add automatic history purge at completion. The application author owns purge policy through persistence setup. This targeted behavior does not deliver the broader core/action refactor; coordinate future execution-boundary work with that direction.
+There is no single-record terminal compaction and no constant-record-count goal. Historian/Workflow must not automatically purge history at completion: direct users own that lifecycle. WorkflowManager, however, now automatically cleans up managed history and registration after success or failure. Retained root outcomes remain useful for recovery when execution completed but manager cleanup was interrupted; they do not imply a manager retention or result-retrieval feature. This targeted behavior does not deliver the broader core/action refactor; coordinate future execution-boundary work with that direction.
 
 ### 3.6 Storage failures
 
@@ -156,11 +161,24 @@ The intermittent pending-action replay failure is resolved. During suspension, d
 
 The fix skips Action withdrawal on Quest suspension, consistent with State/Resource. No settling waits, collision retries, relaxed uniqueness or SQL schema changes were used. The author confirmed the fix from another session. That session reported 20/20 exact SQLite recovery runs and 5/5 focused suite repetitions without background uniqueness errors; these counts predate the subsequent test simplification.
 
-## 5. What is not implemented
+### Implemented manager lifecycle (new milestone)
 
-- Durable manager registration before execution; MA13 still fails.
-- A new manager-storage interface or its memory/filesystem/SQL implementations.
-- The broader core/action refactor and proposed join/cancel/remove lifecycle; separate manager results remain in the old implementation.
+- `src/quest/manager.py` now contains only the new WorkflowManager; the author removed the old definition. It takes workflow/history factories, an unspecified `persistent_kv_store`, and an optional serializer, not BlobStorage or a SQL engine.
+- The KV dependency currently assumes synchronous `items()` and membership checks over a readable view, plus awaited `put` and `remove`. Its formal protocol, initialization/loading, cache/commit/error semantics, namespace setup, argument serialization, and concrete backends are not yet delivered. Normal registrations are `(workflow_type, args, kwargs)`; `(None, None, None)` is the cleanup/cancellation tombstone.
+- Registration is awaited before workflow opening. A manager lock serializes duplicate checks, registration, cancellation intent and storage cleanup. No lock is held while awaiting execution or monitor termination; the current simple lock does cover storage I/O and workflow opening.
+- `_ManagedWorkflow` groups workflow, history, monitor and lifecycle flags. Monitors await real execution, consume/log workflow failures rather than store outcomes, preserve resumable suspension, and own terminal cleanup. Successful cleanup retires the runtime entry and frees its ID.
+- `cancel_workflow` writes intent before stopping execution through Workflow context exit, then shields its monitor wait. A per-entry context-close guard prevents completion/cancellation/shutdown from closing the Workflow context twice.
+- Shutdown rejects new starts, snapshots entries, signals suspension, drains monitors, and collects all monitor exceptions (including unexpected cancellation) before raising an error group. Expected workflow suspension is classified within the monitor, not filtered from gather results.
+- Startup finishes tombstone cleanup in history-before-registration order. Runtime cleanup uses tombstone-before-history-before-registration ordering. This provides the intended recovery mechanism, not proof of crash durability.
+- `_results`, `_store_result`, old retention/join/result APIs and separate deletion were removed with the old manager. Existing callers/tests/demos have not all migrated and still reference the old constructor/semantics.
+- `quest_test/test_manager_lifecycle.py` has six passing public-API tests using a test-owned MemoryKV and ListHistory. These prove in-process lifecycle/replay only; see section 7 for coverage and limits.
+
+## 5. What is not implemented or verified
+
+- A formal manager/KV-storage interface or production memory/filesystem/SQL implementations, including namespace wiring and serialization of registration arguments.
+- Actual disk/process verification of registration-before-execution and interrupted cancellation/cleanup. MA13 remains open: the old abrupt-process failure is historical evidence, not a fresh result against this manager. Do not claim it fixed from in-process tests.
+- Migration of existing manager factories, tests, demos and any supported optional adapters; deprecated persistence API removal remains blocked on that migration.
+- The broader core/action refactor.
 - A universal suspension adapter for History operations outside append writes through `Ledger.add_record`; general cache invalidation and unknown-commit/crash recovery policy. Startup load/pruning errors intentionally propagate before execution and are resolved policy, not outstanding suspension work.
 - Resolution of async cleanup warnings; full PostgreSQL verification; fresh-process terminal-outcome coverage; performance guarantees, distributed ownership or corruption/power-loss recovery guarantees.
 
@@ -168,7 +186,7 @@ Normal root-outcome replay and resource/external pruning are implemented as desc
 
 Do not infer those capabilities from the successful History tests.
 
-Current manager facts: `manager.py` takes BlobStorage and a separate synchronous HistoryFactory, reloads registry/result blobs on entry, primarily persists manager state on exit, schedules `_store_result` callbacks, and removes registration on completion. These are the old semantics to replace, not the agreed end state. The author has assigned history purge policy to the application through persistence setup. How that affects the previously agreed manager removal/history-deletion coupling must be explicitly revisited; this session did not settle a replacement manager-removal API.
+Current manager facts are recorded in section 4. The immediate next bounded slice is to define and implement the KV-store contract/backends, then migrate callers and verify actual recovery. Do not reimplement the completed monitor/lifecycle refactor. Review edge cases as concrete storage is integrated: registration/open failures, cleanup failures and retry, cancellation after a monitor has already ended on suspension, partial startup failure, shutdown interruption, and action routing during terminal cleanup. The focused tests do not establish all of these paths.
 
 ## 6. Recommended staged work
 
@@ -177,31 +195,30 @@ Current manager facts: `manager.py` takes BlobStorage and a separate synchronous
 Discuss one item at a time; do not ask the author to approve a large implementation package.
 
 1. Define the manager-store protocol and how it is paired with each history implementation. Do not force every backend to masquerade as SQL or expose SQL sessions in core.
-2. Revisit manager registration/removal and application-owned history purge policy. Do not assume removal automatically purges history or silently prescribe crash-atomic purge semantics; settle the public API and setup responsibility with the author.
-3. Settle representation/acknowledgment of permanent cancellation and restart semantics. Append-write suspension is implemented at `Ledger.add_record`; startup load/pruning errors intentionally propagate and abort opening. Manager-level durable suspension semantics remain future work.
+2. Use the implemented start/invoke/cancel surface as the current baseline, with manager-owned cleanup and no retention or separate delete API. Settle how persistence setup encapsulates both registrations and histories, including fresh-history deletion, without moving lifecycle policy into Historian.
+3. Build on the implemented tombstone/monitor cleanup mechanism rather than reopening orchestration design by default. Specify KV commit/publication, load and retry semantics, then verify interrupted cleanup and ID reuse without assuming cross-store crash-atomic deletion. Append-write suspension and startup load/pruning error propagation remain as previously agreed.
 4. Coordinate the broader core/action refactor with any future execution-boundary changes; normal terminal replay is implemented and single-record compaction is not a goal.
 
-Other queued choices: final API names; whether any auto-removal policy is needed beyond default retention; aliases durability/collision rules; optional schema setup controls; obsolete AWS adapter disposition. Public suspend is not a required initial feature.
+Other queued choices: detailed API signatures; aliases durability/collision rules if aliases are retained; optional schema setup controls; obsolete AWS adapter disposition. Public suspend is not a required initial feature. Retention, a durable manager join/result facility, and separate deletion are not current requirements.
 
 ### Phase B — maintain and extend terminal replay
 
-Normal retained-outcome replay is implemented and covered for structured result, `None`, failure type/arguments, nested tasks, repeated reopening, and accepted external action with nested effects. Do not add single-record terminal compaction or automatic completion purge. If changing the recorded execution boundary as part of the broader core/action refactor, preserve these replay guarantees and explicitly test crash/reopen behavior. Fresh-process terminal-outcome coverage remains unverified.
+Normal retained-outcome replay is implemented and covered for structured result, `None`, failure type/arguments, nested tasks, repeated reopening, and accepted external action with nested effects. Preserve it for standalone workflows and recovery before manager cleanup. Do not add single-record terminal compaction or Historian-owned completion purge; manager-owned terminal cleanup is separate. If changing the recorded execution boundary as part of the broader core/action refactor, preserve these replay guarantees and explicitly test crash/reopen behavior. Fresh-process terminal-outcome coverage remains unverified.
 
 ### Phase C — manager storage and durable registration
 
-- Introduce the small manager-specific interface based on agreed operations: load registrations, register, persist cancellation intent, and remove registrations. Settle any history-cleanup coordination with the author in light of application-owned purge policy. Method names/schema are not prescribed here.
+- Formalize the KV interface used by the implemented manager: readable registration snapshots/membership, awaited writes/removals, initialization/loading, commit/cache publication and failure behavior. Define JSON-compatible registration serialization through the existing serializer conventions rather than assuming the in-memory tuple/argument representation is directly persistable. Pair it with history creation/loading/deletion and namespace setup so the manager encapsulates managed data.
 - Implement memory, filesystem and SQL stores. Reuse safety-critical filesystem helpers, not the deprecated generic blob abstraction. Keep SQL implementations optional and share the application engine with SQLHistory where desired.
-- Persist registration before execution and reject duplicates durably; recover original workflow type/arguments on startup. Keep namespace isolation and explicit caller-owned engine lifecycle.
-- Keep completed registrations until removal; do not add a separate terminal-result table or unregistered-history lookup API.
+- Registration-before-opening, duplicate serialization and startup argument reconstruction are implemented at manager level. Verify them with concrete stores, fresh objects/processes and namespace isolation. Keep explicit caller-owned engine lifecycle.
+- Terminal cleanup ordering is implemented. Verify actual interrupted cleanup and retry safety rather than rebuilding it. Do not add a retention option, terminal-result table, or unregistered-history outcome lookup API.
 - Close MA13 without weakening its abrupt-process assertions. Manager shutdown must not be the only persistence boundary.
 
-### Phase D — join, cancel, remove and shutdown
+### Phase D — cancellation, automatic cleanup and shutdown (implemented baseline; durable validation pending)
 
-- Implement join through managed Workflow tasks/replay; shield execution from join-waiter cancellation.
-- Durable permanent cancel intent before signal; await task termination and cleanup. A crash after intent must not restart unwanted business execution. Retained cancelled workflows remain joinable as cancelled.
-- Settle registration removal, ID reuse, and application-owned history purge setup with the author. Do not assume completion purges history, couple manager removal to implicit history deletion, or add an archive policy inside Quest.
-- Replace old `_results`, `_store_result` outcome persistence and obsolete get-result/deletion policy paths as their responsibilities disappear.
-- Own/drain background tasks at shutdown; propagate suspension/failure coherently. Do not incidentally change unrelated author-managed task lifetime contracts.
+- Preserve the implemented monitor-owned cleanup and tombstone-first cancellation sequence. Verify that cancellation waits for actual task termination/async cleanup and that abrupt interruption after intent cannot restart unwanted business execution, using real stores.
+- Validate retry-safe deletion, interrupted terminal cleanup and ID reuse. Startup tombstone cleanup is implemented; no internal cancellation-workflow infrastructure is required by the current approach.
+- The old result/retention/separate-deletion paths are removed from manager.py. Migrate callers/tests that depend on them; do not restore them merely to satisfy obsolete assertions. Coordinate intentional public-API test changes with the author.
+- Shutdown admission control, suspension, monitor draining and exception aggregation are implemented and have focused in-process coverage. Extend only for meaningful uncovered contracts, including interruption and failure paths as needed; do not incidentally change unrelated author-managed task lifetime contracts.
 
 ### Phase E — storage failure policy
 
@@ -215,7 +232,7 @@ Append-write failure suspension is already implemented through `Ledger.add_recor
 ### Phase F — remove the prototype and finish validation
 
 - Remove deprecated blob classes and exports only after manager factories, tests, demos and any supported optional adapters no longer use them.
-- Decide whether to remove History.clear; current execution does not require it. Do not preserve redundant methods solely for the old prototype.
+- History.clear now serves manager cleanup and tombstone recovery; do not remove it as unused. Verify its fresh-instance/retry semantics for each backend, or agree a replacement deletion capability before changing it.
 - Update public examples and factories. Keep implementation-specific imports optional and no hidden SQL requirement for ListHistory/filesystem execution.
 - Run SQLite and PostgreSQL coverage; if PostgreSQL is unavailable, report skips instead of claiming support is verified.
 - Update this plan, the test plan and relevant backlog items with precise completed/deferred scope.
@@ -230,7 +247,7 @@ poetry run pytest -q -o log_cli=false quest_test/test_*.py
 
 The shell selects root-level files only; no v3 discovery. The latest full run reported **152 cases: 142 passed, 2 failed, 8 skipped, 1 warning**. PostgreSQL was among the optional skipped coverage; `QUEST_TEST_POSTGRES_URL` was not configured. No fresh-process terminal-outcome test was run. No new test run was performed solely to update this document.
 
-Failures from that historical run (CX04 has since been resolved; MA13 remains outstanding):
+Failures from that historical run (CX04 has since been resolved; MA13 remains unverified against the new manager and its old caller still needs migration):
 
 - `quest_test/test_manager.py::test_manager_discovers_unfinished_workflow_after_abrupt_process_exit`: a completed-step witness exists, but the fresh manager cannot discover registration (`KeyError: 'durable'`). This is the known MA13 gap tracked in [revisit-persistence](../backlog/revisit-persistence.md), not the resolved ordinal race.
 
@@ -238,7 +255,7 @@ Failures from that historical run (CX04 has since been resolved; MA13 remains ou
 
 Focused pruning/step/task validation plus the targeted terminal external-action replay: **24 passed, 1 warning**. The full and focused counts are separate runs, not cumulative evidence.
 
-The full run emitted a `PytestUnraisableExceptionWarning` from a `Historian._run` coroutine (`RuntimeError: coroutine ignored GeneratorExit`) during resource cleanup. The earlier focused run also emitted an unraisable coroutine cleanup warning. Async cleanup warnings remain unresolved; do not treat passing assertions as fixing them. Resource-stream and manager result-task lifecycle concerns remain separate.
+The full run emitted a `PytestUnraisableExceptionWarning` from a `Historian._run` coroutine (`RuntimeError: coroutine ignored GeneratorExit`) during resource cleanup. The earlier focused run also emitted an unraisable coroutine cleanup warning. Async cleanup warnings remain unresolved; do not treat passing assertions as fixing them. Resource-stream diagnostics remain separate from the old manager result-task machinery, which has since been removed. Removal of that machinery does not establish that the underlying async diagnostics are fixed.
 
 ### Subsequent focused persistence-error verification
 
@@ -252,13 +269,27 @@ Result: **5 passed in 0.30s**, including `test_filesystem_write_failure_suspends
 
 The repeat-run numbers for the resolved SQL race came from the other session and are separate evidence, not a new full run performed while writing this plan. Reverify after code changes.
 
+### Subsequent focused manager-lifecycle verification
+
+```sh
+poetry run pytest -q -o log_cli=false quest_test/test_manager_lifecycle.py
+```
+
+Latest observed result after test improvements: **6 passed in 0.12s**. No full suite was rerun for this milestone or solely to update this document. Existing shared test factories and demos still use the old manager constructor, so the historical full-suite result is not a current compatibility baseline.
+
+The tests use only public Quest imports and actual workflow execution, with a test-owned MemoryKV and retained ListHistory. They cover success/failure cleanup, ID reuse, cancellation waiting for an async finally block, graceful suspension/reopening with positional and keyword arguments, concurrent duplicate starts across a yielding registration write, startup tombstone cleanup, and shutdown waiting for a peer workflow's async cleanup despite another monitor's cleanup error. Tests now use failure-safe context/task/gate cleanup and meaningful phase comments. These are in-process tests: no filesystem, SQL, fresh-process or abrupt-outage guarantee is established.
+
+A narrow FailingHistory adapter injects a clear failure. The author explicitly approved mocks for narrowly scoped fault handling when naturally producing the fault is overly awkward or difficult. Execution/replay machinery is still real.
+
+The passing run prints **`Future exception was never retrieved`** from Historian's failure handling. The monitor consumes/logs the workflow task failure, but a separate underlying future remains unobserved. This diagnostic is unresolved and is distinct from the older GeneratorExit/pending-task warnings; do not claim either fixed.
+
 ### Tests to preserve and extend
 
-- Real public API execution, no mocks of replay/storage machinery. Every test needs a scenario comment and useful phase/coordination comments.
+- Real public API execution rather than mocked execution/replay machinery. Narrow mocks/adapters are appropriate for fault handling when creating the real fault is overly awkward or difficult, as explicitly approved by the author. Every test needs a scenario comment and useful phase/coordination comments.
 - Existing step/task/resource/action behavior assertions should survive internal changes unless the author explicitly changes the corresponding API semantics.
 - History backend tests cover keys/order, atomic mixed apply, bulk pruning, reload after ordinal gaps/full deletion, namespace isolation, concurrency, real workflow replay and pending external requests.
 - `test_sql_history.py` intentionally retains one observable atomicity/cache-consistency test with real SQLite insert failure. Do not restore exact index/type assertions or survivor-rewrite tests merely to pin implementation details.
-- For new manager semantics cover registration before act, retained completed/cancelled join across restart, duplicate rejection, join waiter cancellation, permanent cancel/cleanup, removal/ID reuse and namespace isolation.
+- Preserve the new manager's focused lifecycle coverage and extend it to actual manager-store backends: registration before act, restart of unfinished workflows, duplicate rejection, automatic registration/history cleanup after both success and failure, permanent cancellation with awaited async cleanup, interrupted cancellation/terminal-cleanup recovery, ID reuse after cleanup, and namespace isolation. No retention, internal cancellation-workflow, or durable manager join/result tests are required by the current direction.
 - Use real files/databases and fresh objects/processes where continuity is claimed. ListHistory reuse is ephemeral replay, not durable reload. Keep clocks/gates bounded; no arbitrary sleeps or mandatory suspension-settling waits to mask races.
 - Test normal, exceptional, suspended and cancelled paths, including meaningful resource-bearing concurrent cases. Account for accepted external actions and observer timing without demanding every intermediate snapshot.
 - Preserve the best-effort external-effect/idempotency tests. Stronger storage consistency does not imply exactly-once external calls.
@@ -280,6 +311,7 @@ The repeat-run numbers for the resolved SQL race came from the other session and
 | Backend and SQL correctness tests | `quest_test/test_history.py`, `quest_test/test_sql_history.py` |
 | Startup pruning and interleaved-task replay tests | `quest_test/test_pruning.py`, `quest_test/test_step.py`, `quest_test/test_task.py` |
 | Retained terminal outcome replay | `quest_test/test_terminal_reopen.py` |
-| Manager and recovery acceptance | `quest_test/test_manager.py`, `test_persistence.py`, `test_process_recovery.py`, `test_integration.py` under `quest_test/` |
+| New manager lifecycle (in-process) | `quest_test/test_manager_lifecycle.py` |
+| Existing manager/recovery tests (caller migration pending) | `quest_test/test_manager.py`, `test_persistence.py`, `test_process_recovery.py`, `test_integration.py` under `quest_test/` |
 
 Start by asking the author which bounded next phase they want to work through. Do not reimplement completed History work or begin the whole manager/core redesign solely from this handoff.

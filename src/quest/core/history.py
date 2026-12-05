@@ -70,4 +70,3 @@ class History[T](Protocol):
 
         Reserved for explicit disposal, not automatic workflow completion.
         """
-        ...  # TODO - this method may be unnecessary. Determine after WorkflowManager refactor is complete.
