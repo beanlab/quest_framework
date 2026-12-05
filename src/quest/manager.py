@@ -3,6 +3,7 @@ from contextvars import ContextVar
 from typing import Protocol, Callable, TypeVar, Any, TypedDict
 
 from .core.history import History
+from .core.resources import IDENTITY
 from .core.serializer import StepSerializer
 from .core.suspension import is_suspension
 from .core.utils import serialize_exception, deserialize_exception, get_current_timestamp
@@ -282,6 +283,114 @@ class WorkflowManager:
 
         else:
             raise WorkflowNotFound(f"Workflow '{workflow_id}' does not exist.")
+
+
+class WorkflowManager:
+    def __init__(
+            self,
+            create_workflow: Callable[[str], Callable],
+            create_history: Callable[[str], History],
+            persistent_kv_store,
+            serializer: StepSerializer = None
+    ):
+        self._create_workflow = create_workflow
+        self._create_history = create_history
+
+        self._serializer = serializer
+
+        self._workflow_data = persistent_kv_store
+        self._running_workflows: dict[str, Workflow] = {}
+        self._workflow_histories: dict[str, History] = {}
+        self._workflow_tasks: dict[str, asyncio.Task] = {}
+
+    async def __aenter__(self):
+        for workflow_id, (workflow_type, args, kwargs) in self._workflow_data.items():
+            if workflow_type is None:
+                # This workflow was canceled, and thus should not be restarted
+                await self._create_history(workflow_id).clear()
+                await self._workflow_data.remove(workflow_id)
+                continue
+
+            await self._start_workflow(workflow_id, workflow_type, args, kwargs)
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        # Pause all the workflows
+        for workflow_id, workflow in self._running_workflows.items():
+            await workflow.__aexit__(exc_type, exc_val, exc_tb)
+
+        # Observe that all workflow monitoring tasks have concluded
+        for task in self._workflow_tasks.values():
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    async def _record_workflow_start(self, workflow_id: str, workflow_type: str, *args, **kwargs):
+        await self._workflow_data.put(workflow_id, (workflow_type, args, kwargs))
+
+    async def _clean_up(self, workflow_id: str):
+        await self._workflow_data.put(workflow_id, (None, None, None))
+        await self._workflow_histories[workflow_id].clear()
+        await self._workflow_data.remove(workflow_id)
+        del self._workflow_histories[workflow_id]
+
+    async def _clean_up_after_completion(self, workflow_id, workflow: Workflow):
+        needs_cleanup = True
+        try:
+            await workflow.task
+
+        except asyncio.CancelledError as cancel:
+            if is_suspension(cancel):
+                needs_cleanup = False
+        finally:
+            if needs_cleanup:
+                await self._clean_up(workflow_id)
+
+    async def _start_workflow(self, workflow_id: str, workflow_type: str, args, kwargs):
+        quest_logger.debug('Starting workflow %s %s', workflow_type, workflow_id)
+        workflow_manager.set(self)
+
+        workflow_function = self._create_workflow(workflow_type)
+        history = self._create_history(workflow_id)
+        self._workflow_histories[workflow_id] = history
+
+        workflow = Workflow(
+            workflow_id, workflow_function,
+            *args,
+            serializer=self._serializer, storage=history,
+            **kwargs
+        )
+        await workflow.__aenter__()
+        self._running_workflows[workflow_id] = workflow
+        self._workflow_tasks[workflow_id] = asyncio.create_task(self._clean_up_after_completion(workflow_id, workflow))
+
+    async def start_workflow(self, workflow_id: str, workflow_type: str, *args, **kwargs):
+        if self.has_workflow(workflow_id):
+            raise ValueError(f'{workflow_id} already in use')
+        await self._record_workflow_start(workflow_id, workflow_type, args, kwargs)
+        await self._start_workflow(workflow_id, workflow_type, args, kwargs)
+
+    def invoke_action(self, workflow_id: str, identity: IDENTITY, name: str, *args, **kwargs):
+        if not self.has_workflow(workflow_id):
+            raise ValueError(f'Unrecognized workflow {workflow_id}')
+        return self._running_workflows[workflow_id].invoke_action(identity, name, *args, **kwargs)
+
+    def resource_stream(self, workflow_id: str, identitites: list[str]):
+        if not self.has_workflow(workflow_id):
+            raise ValueError(f'Unrecognized workflow {workflow_id}')
+        return self._running_workflows[workflow_id].resource_stream(identitites)
+
+    def has_workflow(self, workflow_id: str):
+        return workflow_id in self._workflow_data
+
+    async def cancel_workflow(self, workflow_id: str):
+        if not self.has_workflow(workflow_id):
+            raise ValueError(f'Unrecognized workflow {workflow_id}')
+
+        await self._workflow_data.put(workflow_id, (None, None, None))
+        await self._running_workflows[workflow_id].__aexit__(None, None, None)
+        await self._workflow_tasks[workflow_id]
+        await self._clean_up(workflow_id)
 
 
 def find_workflow_manager() -> WorkflowManager:

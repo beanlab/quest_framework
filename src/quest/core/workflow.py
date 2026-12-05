@@ -2,7 +2,8 @@ import asyncio
 from functools import wraps, WRAPPER_ASSIGNMENTS
 from typing import Self
 
-from quest.core.historian import Historian
+from .resources import IDENTITY
+from .historian import Historian
 
 
 class Workflow:
@@ -30,16 +31,8 @@ class Workflow:
             return await self._historian.workflow_task
         return asyncio.create_task(wait_on_historian(), name='wait_on.' + self._historian.workflow_id)
 
-    @wraps(Historian.get_resource_stream)
-    def resource_stream(self, *args, **kwargs):
-        return self._historian.get_resource_stream(*args, **kwargs)
+    def resource_stream(self, identities: list[str]):
+        return self._historian.get_resource_stream(identities)
 
-    @wraps(
-        Historian.external_invoke_action,
-        assigned=tuple(
-            attr for attr in WRAPPER_ASSIGNMENTS
-            if attr not in {"__name__", "__qualname__"}
-        ),
-    )
-    def invoke_action(self, *args, **kwargs):
-        return self._historian.external_invoke_action(*args, **kwargs)
+    def invoke_action(self, identity: IDENTITY, name: str, *args, **kwargs):
+        return self._historian.external_invoke_action(identity, name, *args, **kwargs)
